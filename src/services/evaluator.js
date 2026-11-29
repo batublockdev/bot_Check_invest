@@ -36,7 +36,7 @@ import {
   logActivity,
 } from '../lib/db.js';
 
-import { redis, getSnapshot, setDedup, clearDedup } from '../lib/redis.js';
+import { redis, getSnapshot, setDedup, clearDedup , getCooldown, setCooldown } from '../lib/redis.js';
 
 // --------------------------------------------------
 // Public client — BSC
@@ -190,6 +190,14 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
   }
 
   // Trigger detected — enqueue with dedup
+  // Trigger detected — check cooldown (set by executor after trigger_expired,
+  // prevents SELL_ALL -> CANCELLED oscillation loops at threshold boundary)
+  const cooldownKey = `triggercooldown:${CHAIN_ID}:${contractAddress.toLowerCase()}:${token.toLowerCase()}`;
+  if (await getCooldown(cooldownKey)) {
+    console.log(`[evaluator] Cooldown active — skipping trigger for ${token.slice(0, 8)}... on ${contractAddress.slice(0, 8)}...`);
+    return { action: 'COOLDOWN', reason: 'Trigger cooldown active' };
+  }
+
   const dedupKey = `sell:${CHAIN_ID}:${contractAddress.toLowerCase()}:${token.toLowerCase()}`;
   const isUnique = await setDedup(dedupKey, DEDUP_TTL_SECONDS);
 

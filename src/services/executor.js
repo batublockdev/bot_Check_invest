@@ -62,7 +62,11 @@ import {
   updateAssetStatus,
 } from '../lib/db.js';
 
-import { redis, acquireLock, releaseLock, clearDedup } from '../lib/redis.js';
+import { redis, acquireLock, releaseLock, clearDedup, setCooldown } from '../lib/redis.js';
+
+// Cooldown after a trigger is cancelled by revalidation (prevents the
+// SELL_ALL -> CANCELLED -> SELL_ALL oscillation loop at threshold boundary).
+const TRIGGER_COOLDOWN_SECONDS = 15 * 60; // 15 min
 import { getNextNonce, rollbackNonce, forceResync } from '../lib/nonce-manager.js';
 
 // --------------------------------------------------
@@ -340,13 +344,25 @@ async function processSellJob(job) {
 
     const currentValue = freshQuote.amountOut;
 
-    // Re-check triggers
-    const belowStop = stopLossBps > 0n && currentValue * BPS <= invested * stopLossBps;
-    const aboveTake = takeProfitBps > 0n && currentValue * BPS >= invested * takeProfitBps;
+    // Re-check triggers (with tolerance to avoid trigger/cancel oscillation
+    // at the exact threshold boundary — revalidation quote differs from the
+    // evaluator's price-engine quote by slippage/block timing).
+    // REVAL_TOLERANCE_BPS: if the trigger fired but a fresh quote is within
+    // this margin of the threshold, still execute (don't cancel).
+    const REVAL_TOLERANCE_BPS = 50n; // 0.5%
+    const belowStop =
+      stopLossBps > 0n &&
+      currentValue * BPS <= invested * stopLossBps + (invested * REVAL_TOLERANCE_BPS) / BPS;
+    const aboveTake =
+      takeProfitBps > 0n &&
+      currentValue * BPS >= invested * takeProfitBps - (invested * REVAL_TOLERANCE_BPS) / BPS;
 
     if (triggerType === 'stop_loss' && !belowStop) {
       console.log(`[executor] Stop loss no longer valid — price recovered`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
+      // Cooldown so the evaluator stops re-triggering every cycle while the
+      // price oscillates around the SL threshold.
+      await setCooldown(`triggercooldown:${chainId}:${contract.toLowerCase()}:${token.toLowerCase()}`, TRIGGER_COOLDOWN_SECONDS);
       await logActivity({
         walletId, type: 'sale', asset: token, assetSymbol: symbol,
         action: 'CANCELLED', reason: `SL revalidation failed — price recovered`,
@@ -357,6 +373,9 @@ async function processSellJob(job) {
     if (triggerType === 'take_profit' && !aboveTake) {
       console.log(`[executor] Take profit no longer valid — price dropped`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
+      // Cooldown so the evaluator stops re-triggering every cycle while the
+      // price oscillates around the TP threshold.
+      await setCooldown(`triggercooldown:${chainId}:${contract.toLowerCase()}:${token.toLowerCase()}`, TRIGGER_COOLDOWN_SECONDS);
       await logActivity({
         walletId, type: 'sale', asset: token, assetSymbol: symbol,
         action: 'CANCELLED', reason: `TP revalidation failed — price dropped`,

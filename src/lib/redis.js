@@ -51,6 +51,19 @@ export async function clearDedup(key) {
 }
 
 // --------------------------------------------------
+// Trigger cooldown (prevents trigger/cancel oscillation loops)
+// --------------------------------------------------
+
+export async function setCooldown(key, ttlSeconds) {
+  await redis.set(key, '1', 'EX', ttlSeconds);
+}
+
+export async function getCooldown(key) {
+  const result = await redis.get(key);
+  return result === '1';
+}
+
+// --------------------------------------------------
 // Price snapshot cache
 // --------------------------------------------------
 
