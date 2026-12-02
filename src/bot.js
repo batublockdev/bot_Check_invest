@@ -9,8 +9,7 @@ import {
 } from 'viem';
 
 import { privateKeyToAccount } from 'viem/accounts';
-import { celo } from 'viem/chains';
-import { withAttribution } from '@celo/attribution-tags';
+import { bsc } from 'viem/chains';
 
 import {
   stockWalletAbi,
@@ -38,8 +37,6 @@ import {
 // --------------------------------------------------
 
 const {
-  CELO_RPC_URL = 'https://forno.celo.org',
-  TAG_ATTRIBUTION,
   STOCKWALLET_ADDRESS,
   UNISWAP_QUOTER_ADDRESS,
   BOT_PRIVATE_KEY,
@@ -86,17 +83,15 @@ if (BLOCK_RANGE < 1n) {
 const account = privateKeyToAccount(BOT_PRIVATE_KEY);
 
 const publicClient = createPublicClient({
-  chain: celo,
-  transport: http(CELO_RPC_URL),
+  chain: bsc,
+  transport: http(BSC_RPC_URL),
 });
 
 const walletClient = createWalletClient({
   account,
-  chain: celo,
-  transport: http(CELO_RPC_URL),
-}).extend(
-  withAttribution(TAG_ATTRIBUTION)
-);
+  chain: bsc,
+  transport: http(BSC_RPC_URL),
+});
 
 let busy = false;
 let state = null;
@@ -271,10 +266,6 @@ async function investAfterDeposit(log) {
 
   await checkAgentRole();
 
-  // invest() multi-swap puede exceder el cap de eth_estimateGas de los
-  // nodos públicos de BSC (16,777,216) → se pasa gas explícito.
-  const INV_TX_GAS = 30_000_000n;
-
   const { request } = await publicClient.simulateContract({
     address: STOCK_ADDRESS,
     abi: stockWalletAbi,
@@ -283,7 +274,10 @@ async function investAfterDeposit(log) {
     account,
   });
 
-  const hash = await walletClient.writeContract({ ...request, gas: INV_TX_GAS });
+  const block = await publicClient.getBlock({ blockTag: 'latest' });
+  const baseGwei = block.baseFeePerGas ? Number(block.baseFeePerGas) / 1e9 : 0;
+  const gasPrice = BigInt(Math.round(Math.max(1.5, baseGwei * 2 + 0.5) * 1e9));
+  const hash = await walletClient.writeContract({ ...request, gasPrice });
 
   console.log('Investment sent:', hash);
 
@@ -480,7 +474,10 @@ async function processToken(token, baseToken, baseDecimals) {
     account,
   });
 
-  const hash = await walletClient.writeContract(request);
+  const block2 = await publicClient.getBlock({ blockTag: 'latest' });
+  const baseGwei2 = block2.baseFeePerGas ? Number(block2.baseFeePerGas) / 1e9 : 0;
+  const gasPrice2 = BigInt(Math.round(Math.max(1.5, baseGwei2 * 2 + 0.5) * 1e9));
+  const hash = await walletClient.writeContract({ ...request, gasPrice: gasPrice2 });
 
   console.log('Sale sent:', hash);
 
@@ -593,7 +590,10 @@ async function checkUsdtBalanceTrigger() {
     account,
   });
 
-  const hash = await walletClient.writeContract({ ...request, gas: 30_000_000n });
+  const block3 = await publicClient.getBlock({ blockTag: 'latest' });
+  const baseGwei3 = block3.baseFeePerGas ? Number(block3.baseFeePerGas) / 1e9 : 0;
+  const gasPrice3 = BigInt(Math.round(Math.max(1.5, baseGwei3 * 2 + 0.5) * 1e9));
+  const hash = await walletClient.writeContract({ ...request, gas: 30_000_000n, gasPrice: gasPrice3 });
   console.log('Balance-triggered investment sent:', hash);
 
   const receipt = await publicClient.waitForTransactionReceipt({ hash });
@@ -839,9 +839,9 @@ async function runOnce() {
   try {
     const chainId = await publicClient.getChainId();
 
-    if (chainId !== 42220) {
+    if (chainId !== 56) {
       throw new Error(
-        `Chain ID ${chainId}; expected Celo 42220.`
+        `Chain ID ${chainId}; expected BSC 56.`
       );
     }
 
@@ -883,14 +883,12 @@ async function main() {
   console.log('Contract:', STOCK_ADDRESS);
   console.log('Bot account:', account.address);
   console.log('DRY_RUN:', DRY_RUN);
-  console.log('Attribution:', TAG_ATTRIBUTION);
-
   await initialize();
 
   const chainId = await publicClient.getChainId();
 
-  if (chainId !== 42220) {
-    throw new Error(`Chain ID ${chainId}; expected Celo mainnet.`);
+  if (chainId !== 56) {
+    throw new Error(`Chain ID ${chainId}; expected BSC mainnet.`);
   }
 
   await checkAgentRole();

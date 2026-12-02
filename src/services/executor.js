@@ -23,6 +23,8 @@ import {
   TAG_ATTRIBUTION,
   EXECUTOR_CONCURRENCY,
   TX_TIMEOUT_MS,
+  MIN_GAS_PRICE_GWEI,
+  GAS_BUMP_FACTOR,
   PAUSE_SECONDS,
   BPS,
   FEE_TIERS_V3,
@@ -86,6 +88,25 @@ const walletClient = createWalletClient({
   chain: bsc,
   transport: http(BSC_RPC_URL),
 });
+
+/**
+ * Gas price floor + retry bump. BSC mempool: TXs at 0.02–1 gwei get stuck
+ * for hours and block the whole nonce queue. Every send uses at least
+ * MIN_GAS_PRICE_GWEI; retries multiply by GAS_BUMP_FACTOR so a stuck TX
+ * can be replaced same-nonce.
+ */
+let _gasBumpMultiplier = 1;
+function resetGasBump() { _gasBumpMultiplier = 1; }
+function nextGasBump() { _gasBumpMultiplier *= GAS_BUMP_FACTOR; return _gasBumpMultiplier; }
+async function getMinGasPrice() {
+  let gwei = MIN_GAS_PRICE_GWEI;
+  try {
+    const block = await publicClient.getBlock({ blockTag: 'latest' });
+    const base = block.baseFeePerGas ? Number(block.baseFeePerGas) / 1e9 : 0;
+    gwei = Math.max(MIN_GAS_PRICE_GWEI, base * 2 + 0.5);
+  } catch { /* fallback to floor */ }
+  return BigInt(Math.round(gwei * 1e9 * _gasBumpMultiplier));
+}
 
 // --------------------------------------------------
 // Gas management — WBNB unwrap inteligente
@@ -170,6 +191,7 @@ async function ensureGasBalance() {
       functionName: 'withdraw',
       args: [amountToUnwrap],
       nonce,
+      gasPrice: await getMinGasPrice(),
     });
 
     const receipt = await publicClient.waitForTransactionReceipt({
@@ -441,7 +463,9 @@ async function processSellJob(job) {
     // Send
     let txHash;
     try {
-      txHash = await walletClient.writeContract({ ...request, nonce });
+      txHash = await walletClient.writeContract({
+        ...request, nonce, gasPrice: await getMinGasPrice(),
+      });
     } catch (sendError) {
       console.error(`[executor] Send failed:`, sendError.shortMessage ?? sendError.message);
       await rollbackNonce(chainId, account.address);
@@ -601,13 +625,16 @@ async function processInvestJob(job) {
     }
 
     // Check which assets have V4 pools configured on-chain
+    // NOTE: explicit V3 paths are disabled — the deployed contract reverses
+    // with Path_invalido() for any path >= 20 bytes (buggy getLastAddress
+    // check: "length >= 20" instead of "< 20"). Until the contract is
+    // redeployed, only empty paths + V4 pools are safe.
     const v4PoolsArray = [];
     const paths = [];
     let hasAnyV4 = false;
 
     for (const token of assets) {
       let v4Pools = [];
-      let path = '0x';
 
       try {
         v4Pools = await readContract(contract, 'getV4Pools', [token]);
@@ -615,22 +642,16 @@ async function processInvestJob(job) {
         if (v4Pools.length > 0) hasAnyV4 = true;
       } catch { /* no V4 pools */ }
 
-      try {
-        const rawPath = await readContract(contract, 'assetPath', [token]);
-        if (rawPath && rawPath !== '0x') path = rawPath;
-      } catch { /* default 0x */ }
-
       v4PoolsArray.push(v4Pools);
-      paths.push(path);
+      paths.push('0x');
     }
 
-    // If no asset has V4 pools AND no asset has a real path,
-    // pass completely empty arrays so the contract uses V3 only.
-    const hasAnyRealPath = paths.some(p => p !== '0x');
-    const finalPaths = (hasAnyV4 || hasAnyRealPath) ? paths : [];
-    const finalV4Pools = (hasAnyV4 || hasAnyRealPath) ? v4PoolsArray : [];
+    // Never pass explicit paths (see note above): pass [] so the contract
+    // uses V3 auto-detect, or per-asset V4 pools when configured on-chain.
+    const finalPaths = [];
+    const finalV4Pools = hasAnyV4 ? v4PoolsArray : [];
 
-    console.log(`[executor] Assets: ${assets.length}, V4 pools: ${hasAnyV4}, real paths: ${hasAnyRealPath}`);
+    console.log(`[executor] Assets: ${assets.length}, V4 pools: ${hasAnyV4} (explicit paths disabled: contract Path_invalido bug)`);
     console.log(`[executor] invest args: paths=${finalPaths.length}, v4Pools=${finalV4Pools.length}`);
 
     const nonce = await getNextNonce(publicClient, chainId, account.address);
@@ -663,9 +684,12 @@ async function processInvestJob(job) {
 
     let receipt;
     const INVEST_ATTEMPTS = 3;
+    resetGasBump();
     for (let attempt = 1; attempt <= INVEST_ATTEMPTS; attempt++) {
       try {
-        const txHash = await walletClient.writeContract({ ...request, nonce, gas: INV_TX_GAS });
+        const txHash = await walletClient.writeContract({
+          ...request, nonce, gas: INV_TX_GAS, gasPrice: await getMinGasPrice(),
+        });
         console.log(`[executor] Invest TX sent (attempt ${attempt}): ${txHash}`);
 
         receipt = await publicClient.waitForTransactionReceipt({
@@ -686,6 +710,8 @@ async function processInvestJob(job) {
       } catch (sendError) {
         console.error(`[executor] Invest send error (attempt ${attempt}):`, sendError.shortMessage ?? sendError.message);
         if (attempt === INVEST_ATTEMPTS) throw sendError;
+        // Bump gas so the retry replaces the stuck TX same-nonce.
+        nextGasBump();
       }
       // Backoff entre intentos — los reverts transitorios (slippage, liquidity)
       // se resuelven dejando pasar un par de bloques.

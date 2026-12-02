@@ -22,7 +22,7 @@ export const LOG_LEVEL = optional('LOG_LEVEL', 'info');
 // --------------------------------------------------
 // Blockchain — BNB Chain (BSC Mainnet, Chain ID 56)
 // --------------------------------------------------
-export const BSC_RPC_URL = optional('BSC_RPC_URL', 'https://bsc-dataseed.binance.org');
+export const BSC_RPC_URL = optional('BSC_RPC_URL', 'https://bsc-rpc.publicnode.com');
 export const CHAIN_ID = 56;
 export const UNISWAP_QUOTER_ADDRESS = required('UNISWAP_QUOTER_ADDRESS');
 export const BOT_PRIVATE_KEY = required('BOT_PRIVATE_KEY');
@@ -54,6 +54,10 @@ export const MAX_ASSETS_PER_WALLET = 100;
 // --------------------------------------------------
 export const EXECUTOR_CONCURRENCY = Number(optional('EXECUTOR_CONCURRENCY', '2'));
 export const TX_TIMEOUT_MS = Number(optional('TX_TIMEOUT_MS', '120000'));
+// BSC mempool: TXs at 0.02–1 gwei are stuck for hours (validators never mine
+// them). Floor gas price + automatic bump on retry so TXs confirm.
+export const MIN_GAS_PRICE_GWEI = Number(optional('MIN_GAS_PRICE_GWEI', '1.5'));
+export const GAS_BUMP_FACTOR = Number(optional('GAS_BUMP_FACTOR', '1.3'));
 export const PAUSE_SECONDS = 24 * 60 * 60; // 24h pause after sale
 
 // --------------------------------------------------
