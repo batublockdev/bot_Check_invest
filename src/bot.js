@@ -593,7 +593,8 @@ async function checkUsdtBalanceTrigger() {
   const block3 = await publicClient.getBlock({ blockTag: 'latest' });
   const baseGwei3 = block3.baseFeePerGas ? Number(block3.baseFeePerGas) / 1e9 : 0;
   const gasPrice3 = BigInt(Math.round(Math.max(1.5, baseGwei3 * 2 + 0.5) * 1e9));
-  const hash = await walletClient.writeContract({ ...request, gas: 30_000_000n, gasPrice: gasPrice3 });
+  // Gas real medido del invest: ~3.3M (ver config.js INV_TX_GAS)
+  const hash = await walletClient.writeContract({ ...request, gas: 4_000_000n, gasPrice: gasPrice3 });
   console.log('Balance-triggered investment sent:', hash);
 
   const receipt = await publicClient.waitForTransactionReceipt({ hash });

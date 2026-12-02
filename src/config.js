@@ -23,6 +23,12 @@ export const LOG_LEVEL = optional('LOG_LEVEL', 'info');
 // Blockchain — BNB Chain (BSC Mainnet, Chain ID 56)
 // --------------------------------------------------
 export const BSC_RPC_URL = optional('BSC_RPC_URL', 'https://bsc-rpc.publicnode.com');
+// RPCs de fallback en orden — el executor los rota al detectar fallas.
+// NOTA: bsc-dataseed.binance.org y otros nodos públicos capan eth_sendRawTransaction
+// en 16,777,216 gas. El invest mide ~23M → si el RPC primario capan, la TX nunca pasa.
+// Solo poner RPCs sin cap como primarios (publicnode, drpc, 1rpc).
+export const BSC_RPC_FALLBACKS = (optional('BSC_RPC_FALLBACKS', 'https://bsc.drpc.org,https://1rpc.io/bnb,https://bsc-rpc.publicnode.com'))
+  .split(',').map(s => s.trim()).filter(Boolean);
 export const CHAIN_ID = 56;
 export const UNISWAP_QUOTER_ADDRESS = required('UNISWAP_QUOTER_ADDRESS');
 export const BOT_PRIVATE_KEY = required('BOT_PRIVATE_KEY');
@@ -56,8 +62,15 @@ export const EXECUTOR_CONCURRENCY = Number(optional('EXECUTOR_CONCURRENCY', '2')
 export const TX_TIMEOUT_MS = Number(optional('TX_TIMEOUT_MS', '120000'));
 // BSC mempool: TXs at 0.02–1 gwei are stuck for hours (validators never mine
 // them). Floor gas price + automatic bump on retry so TXs confirm.
-export const MIN_GAS_PRICE_GWEI = Number(optional('MIN_GAS_PRICE_GWEI', '1.5'));
-export const GAS_BUMP_FACTOR = Number(optional('GAS_BUMP_FACTOR', '1.3'));
+export const MIN_GAS_PRICE_GWEI = Number(optional('MIN_GAS_PRICE_GWEI', '0.1'));
+// Floor bajo: BSC base fee real ~0.05 gwei; 1.5 pagaba 50x de más.
+// Los retries usan GAS_BUMP_FACTOR para reemplazar TXs pegadas same-nonce.
+export const GAS_BUMP_FACTOR = Number(optional('GAS_BUMP_FACTOR', '2'));
+// Gas del TX de invest. Medición real contra contrato 0x0e6B...f7f7
+// (5 assets, paths vacíos): eth_estimateGas = 3,316,088. TX vieja exitosa
+// gastó 3.78M con 6 assets → 4M con margen. Cabe en cualquier RPC público
+// (< cap 16.77M), no requiere RPC sin cap.
+export const INV_TX_GAS = BigInt(optional('INV_TX_GAS', '4000000'));
 export const PAUSE_SECONDS = 24 * 60 * 60; // 24h pause after sale
 
 // --------------------------------------------------

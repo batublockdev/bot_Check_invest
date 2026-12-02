@@ -18,6 +18,7 @@ import { Worker } from 'bullmq';
 
 import {
   BSC_RPC_URL,
+  BSC_RPC_FALLBACKS,
   UNISWAP_QUOTER_ADDRESS,
   BOT_PRIVATE_KEY,
   TAG_ATTRIBUTION,
@@ -34,6 +35,7 @@ import {
   DEDUP_TTL_SECONDS,
   DRY_RUN,
   MIN_INVEST_AMOUNT,
+  INV_TX_GAS,
 } from '../config.js';
 
 import {
@@ -77,17 +79,50 @@ import { getNextNonce, rollbackNonce, forceResync } from '../lib/nonce-manager.j
 
 const account = privateKeyToAccount(BOT_PRIVATE_KEY);
 
+// Transport con RPC fallback: rota al siguiente endpoint cuando el primario
+// retorna error HTTP o una respuesta RPC de error (ej. gas limit too high).
+const rpcChain = [BSC_RPC_URL, ...BSC_RPC_FALLBACKS].filter(
+  (url, i, arr) => arr.indexOf(url) === i
+);
+let _rpcIndex = 0;
+
+function makeTransport() {
+  return http(rpcChain[_rpcIndex], { retryCount: 2, timeout: 20_000 });
+}
+
 const publicClient = createPublicClient({
   chain: bsc,
-  transport: http(BSC_RPC_URL),
+  transport: makeTransport(),
 });
 
 // No attribution tags on BSC (Celo-specific)
 const walletClient = createWalletClient({
   account,
   chain: bsc,
-  transport: http(BSC_RPC_URL),
+  transport: makeTransport(),
 });
+
+/**
+ * Detecta el clásico error "transaction gas limit too high (cap: 16777216)"
+ * del RPC público (bsc-dataseed y similares) y rota al siguiente RPC.
+ * @returns {boolean} true si rotó (re-intentar TX)
+ */
+function rotateRpcOnGasCap(err) {
+  const msg = String(err?.message ?? err?.shortMessage ?? err?.details ?? '').toLowerCase();
+  const isGasCap =
+    msg.includes('gas limit too high') ||
+    msg.includes('cap: 16777216') ||
+    (msg.includes('gas') && msg.includes('16777216'));
+  if (!isGasCap) return false;
+  if (_rpcIndex >= rpcChain.length - 1) return false; // sin más fallbacks
+  _rpcIndex += 1;
+  console.warn(`[executor] RPC cap de gas detectado — rotando a: ${rpcChain[_rpcIndex]}`);
+  // Recrear clients con el nuevo endpoint
+  const t = makeTransport();
+  Object.assign(publicClient, createPublicClient({ chain: bsc, transport: t }));
+  Object.assign(walletClient, createWalletClient({ account, chain: bsc, transport: t }));
+  return true;
+}
 
 /**
  * Gas price floor + retry bump. BSC mempool: TXs at 0.02–1 gwei get stuck
@@ -680,16 +715,28 @@ async function processInvestJob(job) {
     // Public BSC nodes cap eth_estimateGas at 16,777,216 → writeContract without
     // an explicit gas always reverts with "gas required exceeds allowance".
     // Passing gas explicitly skips the node-side estimate.
-    const INV_TX_GAS = 30_000_000n;
+    // INV_TX_GAS viene de config.js (default 4M — gas real medido ~3.3M)
 
     let receipt;
     const INVEST_ATTEMPTS = 3;
     resetGasBump();
     for (let attempt = 1; attempt <= INVEST_ATTEMPTS; attempt++) {
       try {
-        const txHash = await walletClient.writeContract({
+        let txHash;
+        try {
+          txHash = await walletClient.writeContract({
           ...request, nonce, gas: INV_TX_GAS, gasPrice: await getMinGasPrice(),
-        });
+          });
+        } catch (capErr) {
+          // RPC con cap 16.77M → rotar y reintentar inmediatamente en el mismo attempt
+          if (rotateRpcOnGasCap(capErr)) {
+            txHash = await walletClient.writeContract({
+              ...request, nonce, gas: INV_TX_GAS, gasPrice: await getMinGasPrice(),
+            });
+          } else {
+            throw capErr;
+          }
+        }
         console.log(`[executor] Invest TX sent (attempt ${attempt}): ${txHash}`);
 
         receipt = await publicClient.waitForTransactionReceipt({
