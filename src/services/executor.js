@@ -11,6 +11,7 @@ import {
   http,
   getAddress,
   formatUnits,
+  keccak256,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc } from 'viem/chains';
@@ -251,6 +252,74 @@ async function ensureGasBalance() {
     await rollbackNonce(CHAIN_ID, account.address);
     return { bnbBalance, wbnbBalance, unwrapped: false, skipped: 'unwrap_failed' };
   }
+}
+
+// --------------------------------------------------
+// Broadcast fan-out — difunde raw TX a todos los RPCs
+// --------------------------------------------------
+
+/**
+ * Firma localmente y difunde la TX a todos los RPCs del pool.
+ * Problema previo: un solo nodo RPC devuelve hash válido pero descarta
+ * la TX silenciosamente (min-gas-price interno) → nunca mina y nadie la ve.
+ * El fan-out garantiza que al menos un nodo en la red la tenga.
+ * @returns {Promise<string>} hash de la TX
+ */
+async function broadcastTxWithFanout(txParams) {
+  const serialized = await account.signTransaction({
+    ...txParams,
+    chainId: CHAIN_ID,
+    type: 'legacy',
+  });
+  const txHash = keccak256(serialized);
+
+  const results = await Promise.allSettled(
+    rpcChain.map(async (url) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 1,
+          method: 'eth_sendRawTransaction',
+          params: [serialized],
+        }),
+        signal: AbortSignal.timeout(15_000),
+      }).then((r) => r.json());
+      if (res.error) throw new Error(String(res.error.message ?? 'rpc error').slice(0, 100));
+      return res.result;
+    })
+  );
+
+  const ok = results.filter((r) => r.status === 'fulfilled');
+  const failed = results.filter((r) => r.status === 'rejected');
+  if (ok.length === 0) {
+    const firstErr = failed[0]?.reason?.message ?? 'unknown';
+    throw new Error(`Broadcast falló en todos los RPCs: ${firstErr}`);
+  }
+  const hashes = new Set(ok.map((r) => r.value));
+  if (hashes.size > 1) {
+    console.warn(`[executor] ⚠️ RPCs retornaron hashes distintos: ${[...hashes].join(', ')}`);
+  }
+  console.log(`[executor] Broadcast OK en ${ok.length}/${rpcChain.length} RPCs: ${txHash}`);
+  return txHash;
+}
+
+/**
+ * Verifica que la TX exista en algún RPC (propagación real entre nodos).
+ */
+async function verifyPropagation(txHash) {
+  for (const url of rpcChain) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionByHash', params: [txHash] }),
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => r.json());
+      if (res.result) return true;
+    } catch { /* next */ }
+  }
+  return false;
 }
 
 // --------------------------------------------------
@@ -722,21 +791,23 @@ async function processInvestJob(job) {
     resetGasBump();
     for (let attempt = 1; attempt <= INVEST_ATTEMPTS; attempt++) {
       try {
-        let txHash;
-        try {
-          txHash = await walletClient.writeContract({
-          ...request, nonce, gas: INV_TX_GAS, gasPrice: await getMinGasPrice(),
+        const gasPriceWei = await getMinGasPrice();
+        // Firmar + fan-out a todos los RPCs + verificar propagación.
+        // Un solo nodo puede aceptar la TX y descartarla silenciosamente.
+        let txHash = await broadcastTxWithFanout({
+          ...request, nonce, gas: INV_TX_GAS, gasPrice: gasPriceWei,
+        });
+        let propagated = await verifyPropagation(txHash);
+        let bump = 1n;
+        for (let i = 0; i < 3 && !propagated; i++) {
+          bump *= BigInt(Math.round(GAS_BUMP_FACTOR * 100));
+          console.warn(`[executor] TX no propagada — rebroadcast con gas x${bump / 100n}`);
+          txHash = await broadcastTxWithFanout({
+            ...request, nonce, gas: INV_TX_GAS, gasPrice: (gasPriceWei * bump) / 100n,
           });
-        } catch (capErr) {
-          // RPC con cap 16.77M → rotar y reintentar inmediatamente en el mismo attempt
-          if (rotateRpcOnGasCap(capErr)) {
-            txHash = await walletClient.writeContract({
-              ...request, nonce, gas: INV_TX_GAS, gasPrice: await getMinGasPrice(),
-            });
-          } else {
-            throw capErr;
-          }
+          propagated = await verifyPropagation(txHash);
         }
+        if (!propagated) throw new Error(`TX ${txHash} no se propagó a ningún RPC tras 4 intentos`);
         console.log(`[executor] Invest TX sent (attempt ${attempt}): ${txHash}`);
 
         receipt = await publicClient.waitForTransactionReceipt({
