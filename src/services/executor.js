@@ -655,17 +655,47 @@ async function processInvestJob(job) {
       return { status: 'failed', reason: 'simulation_reverted' };
     }
 
-    const txHash = await walletClient.writeContract({ ...request, nonce });
-    console.log(`[executor] Invest TX sent: ${txHash}`);
+    // The invest executes N swaps in one call (~23M gas measured via QuoterV2).
+    // Public BSC nodes cap eth_estimateGas at 16,777,216 → writeContract without
+    // an explicit gas always reverts with "gas required exceeds allowance".
+    // Passing gas explicitly skips the node-side estimate.
+    const INV_TX_GAS = 30_000_000n;
 
-    const receipt = await publicClient.waitForTransactionReceipt({
-      hash: txHash, timeout: TX_TIMEOUT_MS,
-    });
+    let receipt;
+    const INVEST_ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= INVEST_ATTEMPTS; attempt++) {
+      try {
+        const txHash = await walletClient.writeContract({ ...request, nonce, gas: INV_TX_GAS });
+        console.log(`[executor] Invest TX sent (attempt ${attempt}): ${txHash}`);
+
+        receipt = await publicClient.waitForTransactionReceipt({
+          hash: txHash, timeout: TX_TIMEOUT_MS,
+        });
+        if (receipt.status === 'success') break;
+
+        // The TX was mined and reverted. Reverting attempts consume gas —
+        // only retry if this was not the final attempt.
+        console.error(`[executor] Invest TX reverted: ${txHash} (attempt ${attempt})`);
+        if (attempt === INVEST_ATTEMPTS) {
+          await logActivity({
+            walletId, type: 'investment', action: 'FAILED',
+            reason: `Invest TX reverted: ${txHash}`, txHash,
+          });
+          return { status: 'failed', reason: 'tx_reverted' };
+        }
+      } catch (sendError) {
+        console.error(`[executor] Invest send error (attempt ${attempt}):`, sendError.shortMessage ?? sendError.message);
+        if (attempt === INVEST_ATTEMPTS) throw sendError;
+      }
+      // Backoff entre intentos — los reverts transitorios (slippage, liquidity)
+      // se resuelven dejando pasar un par de bloques.
+      await new Promise((r) => setTimeout(r, 15_000));
+    }
 
     if (receipt.status !== 'success') {
       await logActivity({
         walletId, type: 'investment', action: 'FAILED',
-        reason: `Invest TX reverted: ${txHash}`, txHash,
+        reason: 'Invest TX reverted after all attempts',
       });
       return { status: 'failed', reason: 'tx_reverted' };
     }

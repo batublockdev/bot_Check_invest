@@ -271,6 +271,10 @@ async function investAfterDeposit(log) {
 
   await checkAgentRole();
 
+  // invest() multi-swap puede exceder el cap de eth_estimateGas de los
+  // nodos públicos de BSC (16,777,216) → se pasa gas explícito.
+  const INV_TX_GAS = 30_000_000n;
+
   const { request } = await publicClient.simulateContract({
     address: STOCK_ADDRESS,
     abi: stockWalletAbi,
@@ -279,7 +283,7 @@ async function investAfterDeposit(log) {
     account,
   });
 
-  const hash = await walletClient.writeContract(request);
+  const hash = await walletClient.writeContract({ ...request, gas: INV_TX_GAS });
 
   console.log('Investment sent:', hash);
 
@@ -589,7 +593,7 @@ async function checkUsdtBalanceTrigger() {
     account,
   });
 
-  const hash = await walletClient.writeContract(request);
+  const hash = await walletClient.writeContract({ ...request, gas: 30_000_000n });
   console.log('Balance-triggered investment sent:', hash);
 
   const receipt = await publicClient.waitForTransactionReceipt({ hash });
