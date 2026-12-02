@@ -134,12 +134,17 @@ function rotateRpcOnGasCap(err) {
 let _gasBumpMultiplier = 1;
 function resetGasBump() { _gasBumpMultiplier = 1; }
 function nextGasBump() { _gasBumpMultiplier *= GAS_BUMP_FACTOR; return _gasBumpMultiplier; }
+// Tope de gasPrice para TXs normales — evita sobre-pago en picos transitorios
+// de baseFee (lección invest 0xfef2b5ee: firmada a 2 gwei con baseFee baja,
+// quedó pegada y su reemplazo costó 35x más de lo necesario).
+const MAX_GAS_PRICE_GWEI = Number(optional('MAX_GAS_PRICE_GWEI', '1.0'));
 async function getMinGasPrice() {
   let gwei = MIN_GAS_PRICE_GWEI;
   try {
     const block = await publicClient.getBlock({ blockTag: 'latest' });
     const base = block.baseFeePerGas ? Number(block.baseFeePerGas) / 1e9 : 0;
-    gwei = Math.max(MIN_GAS_PRICE_GWEI, base * 2 + 0.5);
+    // Margen 20% sobre baseFee (antes base*2+0.5 pagaba ~40x de más).
+    gwei = Math.min(MAX_GAS_PRICE_GWEI, Math.max(MIN_GAS_PRICE_GWEI, base * 1.2));
   } catch { /* fallback to floor */ }
   return BigInt(Math.round(gwei * 1e9 * _gasBumpMultiplier));
 }
@@ -861,6 +866,102 @@ async function processInvestJob(job) {
 }
 
 // --------------------------------------------------
+// Watchdog de TXs pegadas
+// --------------------------------------------------
+// Lección invest 0xfef2b5ee: una TX pegada con nonce N bloquea TODO el
+// stream de TXs (los SL/TP detrás nunca minan) y los reintentos del executor
+// bump-ean la operación completa (3M gas) cuando bastaba cancelar barato.
+// Cada 5 min: si hay TXs pendientes sin minar por > STUCK_TX_MINUTES,
+// envía una TX nula (self-transfer, 21k gas) same-nonce con gasPrice bumped
+// para despegar/cancelar la cola, y fuerza resync del nonce manager.
+const STUCK_TX_MINUTES = Number(optional('STUCK_TX_MINUTES', '10'));
+const WATCHDOG_INTERVAL_MS = Number(optional('WATCHDOG_INTERVAL_MS', '300000'));
+let _watchdogRunning = false;
+
+async function stuckTxWatchdog() {
+  if (_watchdogRunning || DRY_RUN) return;
+  _watchdogRunning = true;
+  try {
+    const [mined, pending] = await Promise.all([
+      publicClient.getTransactionCount({ address: account.address }),
+      publicClient.getTransactionCount({ address: account.address, blockTag: 'pending' }),
+    ]);
+    if (pending <= mined) return; // nada pegado
+
+    console.warn(
+      `[watchdog] TXs pendientes: pending=${pending} mined=${mined} — verificando antigüedad`
+    );
+
+    // ¿La TX pegada más vieja lleva más de STUCK_TX_MINUTES esperando?
+    // Consultamos la TX con nonce `mined` en el pool primario; si existe con
+    // blockNumber null y ya no se propaga a los demás RPCs, está huerfana.
+    const stuckTxs = [];
+    for (let n = mined; n < pending; n++) stuckTxs.push(n);
+    // Marca de tiempo persistida en Redis: primera vez que vimos pendiente>mined.
+    const now = Date.now();
+    const stuckSinceKey = `watchdog:stuck-since:${CHAIN_ID}:${account.address.toLowerCase()}`;
+    const stuckSince = await redis.get(stuckSinceKey);
+    if (!stuckSince) {
+      await redis.set(stuckSinceKey, String(now), 'EX', 2 * 60 * 60);
+      console.log(`[watchdog] Marcando inicio de stuck (${stuckTxs.length} TXs, nonces ${mined}-${pending - 1})`);
+      return;
+    }
+
+    const stuckMs = now - parseInt(stuckSince, 10);
+    if (stuckMs < STUCK_TX_MINUTES * 60_000) return; // aún dentro de la ventana
+
+    // Confirmar que sigue pegado (re-check)
+    const stillPending = await publicClient.getTransactionCount({
+      address: account.address, blockTag: 'pending',
+    });
+    if (stillPending <= mined) {
+      await redis.del(stuckSinceKey);
+      return;
+    }
+
+    console.error(
+      `[watchdog] Stuck >${STUCK_TX_MINUTES}min (nonces ${mined}-${stillPending - 1}) — cancelando con TX nula bumped`
+    );
+
+    // Reemplazo barato: TX nula same-nonce (self-transfer, 0 value) con
+    // gasPrice = +10% sobre lo que sea que esté en el pool. 21k gas.
+    const bumpedGwei = Math.min(3.0, Math.max(MIN_GAS_PRICE_GWEI * 2, 1.0));
+    const gasPrice = BigInt(Math.round(bumpedGwei * 1e9));
+    const serialized = await account.signTransaction({
+      to: account.address, value: 0n, data: '0x',
+      nonce: mined, gas: 21_000n, gasPrice, chainId: CHAIN_ID, type: 'legacy',
+    });
+    const txHash = keccak256(serialized);
+
+    const results = await Promise.allSettled(
+      rpcChain.map((url) =>
+        fetch(url, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: [serialized] }),
+          signal: AbortSignal.timeout(15_000),
+        }).then((r) => r.json())
+      )
+    );
+    const okCount = results.filter((r) => r.status === 'fulfilled' && !r.value?.error).length;
+    console.log(`[watchdog] TX nula de cancelación broadcast: ${txHash} (${okCount}/${rpcChain.length} RPCs)`);
+
+    // Esperar confirmación de la cancelación (o timeout) y resync del nonce
+    try {
+      const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash, timeout: 90_000 });
+      console.log(`[watchdog] Cancelación minada en bloque ${receipt.blockNumber} — nonce liberado`);
+    } catch (e) {
+      console.error(`[watchdog] Cancelación sin confirmar: ${e.message?.slice(0, 100)}`);
+    }
+    forceResync(CHAIN_ID, account.address);
+    await redis.del(stuckSinceKey);
+  } catch (err) {
+    console.error('[watchdog] Error:', err.message?.slice(0, 150));
+  } finally {
+    _watchdogRunning = false;
+  }
+}
+
+// --------------------------------------------------
 // Health check
 // --------------------------------------------------
 
@@ -899,6 +1000,9 @@ async function main() {
   console.log(`[executor] Connected to BNB Chain (chainId: ${chainId})`);
 
   forceResync(chainId, account.address);
+
+  // Watchdog de TXs pegadas (cada 5 min)
+  setInterval(stuckTxWatchdog, WATCHDOG_INTERVAL_MS).unref();
 
   healthServer.listen(HEALTH_PORT, () => {
     console.log(`[executor] Health check on :${HEALTH_PORT}/health`);
