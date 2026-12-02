@@ -13,6 +13,10 @@ import { redis } from './redis.js';
 const NONCE_PREFIX = 'nonce';
 const RESYNC_INTERVAL_MS = 60_000; // resync every 60s
 
+// Allow redis to run slightly ahead of the chain (pending txs in flight).
+// Beyond this margin the counter is considered drifted and gets reset.
+const DRIFT_TOLERANCE = 5;
+
 const resyncTimestamps = new Map();
 
 /**
@@ -57,6 +61,15 @@ export async function getNextNonce(publicClient, chainId, signerAddress) {
     } else if (!exists) {
       await redis.set(key, onChainNonce);
       console.log(`[nonce] Initialized ${key} from on-chain: ${onChainNonce}`);
+    } else if (currentRedis > onChainNonce + DRIFT_TOLERANCE) {
+      // Redis drifted ahead of the chain (e.g. accumulated rollbacks during
+      // failed sends). Every tx will be stuck with a future nonce and never
+      // mine — force the counter back to the on-chain truth.
+      await redis.set(key, onChainNonce);
+      console.error(
+        `[nonce] DRIFT DETECTED ${key}: redis=${currentRedis} >> onChain=${onChainNonce}. ` +
+        `Counter reset to on-chain value. Past txs were sent with invalid nonces.`
+      );
     }
 
     resyncTimestamps.set(key, Date.now());
