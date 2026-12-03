@@ -137,7 +137,7 @@ function nextGasBump() { _gasBumpMultiplier *= GAS_BUMP_FACTOR; return _gasBumpM
 // Tope de gasPrice para TXs normales — evita sobre-pago en picos transitorios
 // de baseFee (lección invest 0xfef2b5ee: firmada a 2 gwei con baseFee baja,
 // quedó pegada y su reemplazo costó 35x más de lo necesario).
-const MAX_GAS_PRICE_GWEI = Number(optional('MAX_GAS_PRICE_GWEI', '1.0'));
+const MAX_GAS_PRICE_GWEI = Number(process.env.MAX_GAS_PRICE_GWEI ?? '1.0');
 async function getMinGasPrice() {
   let gwei = MIN_GAS_PRICE_GWEI;
   try {
@@ -874,8 +874,8 @@ async function processInvestJob(job) {
 // Cada 5 min: si hay TXs pendientes sin minar por > STUCK_TX_MINUTES,
 // envía una TX nula (self-transfer, 21k gas) same-nonce con gasPrice bumped
 // para despegar/cancelar la cola, y fuerza resync del nonce manager.
-const STUCK_TX_MINUTES = Number(optional('STUCK_TX_MINUTES', '10'));
-const WATCHDOG_INTERVAL_MS = Number(optional('WATCHDOG_INTERVAL_MS', '300000'));
+const STUCK_TX_MINUTES = Number(process.env.STUCK_TX_MINUTES ?? '10');
+const WATCHDOG_INTERVAL_MS = Number(process.env.WATCHDOG_INTERVAL_MS ?? '300000');
 let _watchdogRunning = false;
 
 async function stuckTxWatchdog() {
