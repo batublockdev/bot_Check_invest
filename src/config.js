@@ -70,7 +70,7 @@ export const GAS_BUMP_FACTOR = Number(optional('GAS_BUMP_FACTOR', '2'));
 // (5 assets, paths vacíos): eth_estimateGas = 3,316,088. TX vieja exitosa
 // gastó 3.78M con 6 assets → 4M con margen. Cabe en cualquier RPC público
 // (< cap 16.77M), no requiere RPC sin cap.
-export const INV_TX_GAS = BigInt(optional('INV_TX_GAS', '4000000'));
+export const INV_TX_GAS = BigInt(optional('INV_TX_GAS', '40000000'));
 export const PAUSE_SECONDS = 24 * 60 * 60; // 24h pause after sale
 
 // --------------------------------------------------

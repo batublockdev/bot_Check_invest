@@ -834,12 +834,31 @@ async function processInvestJob(job) {
         // The TX was mined and reverted. Reverting attempts consume gas —
         // only retry if this was not the final attempt.
         console.error(`[executor] Invest TX reverted: ${txHash} (attempt ${attempt})`);
+        // Detalle completo del revert: gas provisto, gas quemado, % y motivo
+        const gasUsed = receipt.gasUsed ?? 0n;
+        const gasProvided = BigInt(gas);
+        const gasPct = gasProvided > 0n ? `${((gasUsed * 100n) / gasProvided).toString()}%` : '?';
+        let revertReason = '';
+        try {
+          const simErr = await publicClient.simulateContract({
+            address: contract, abi: stockWalletAbi, functionName: 'invest',
+            args: [finalPaths, finalV4Pools], account,
+          });
+          revertReason = ' (replay OK — el revert fue transitorio/slippage)';
+        } catch (e) {
+          revertReason = ` — motivo: ${e.shortMessage ?? e.message}`.slice(0, 300);
+        }
+        const revertDetail =
+          `Invest TX reverted | attempt ${attempt} | tx: ${txHash} | ` +
+          `gas provisto: ${gasProvided.toString()} | gas consumido: ${gasUsed.toString()} (${gasPct}) | ` +
+          `nonce: ${nonce}${revertReason}`;
+        console.error(`[executor] ${revertDetail}`);
         if (attempt === INVEST_ATTEMPTS) {
           await logActivity({
             walletId, type: 'investment', action: 'FAILED',
-            reason: `Invest TX reverted: ${txHash}`, txHash,
+            reason: revertDetail, txHash,
           });
-          return { status: 'failed', reason: 'tx_reverted' };
+          return { status: 'failed', reason: revertDetail };
         }
       } catch (sendError) {
         console.error(`[executor] Invest send error (attempt ${attempt}):`, sendError.shortMessage ?? sendError.message);
