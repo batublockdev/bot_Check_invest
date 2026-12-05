@@ -12,6 +12,7 @@ import {
   getAddress,
   formatUnits,
   keccak256,
+  encodeFunctionData,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc } from 'viem/chains';
@@ -791,6 +792,14 @@ async function processInvestJob(job) {
     // Passing gas explicitly skips the node-side estimate.
     // INV_TX_GAS viene de config.js (default 4M — gas real medido ~3.3M)
 
+    // La request de simulateContract NO trae `to`/`data` (trae functionName/args):
+    // firmarla directo con account.signTransaction produce una TX con to=null y
+    // calldata 0x ("creación de contrato" vacía). Para el fan-out firmamos calldata
+    // concreto con encodeFunctionData.
+    const investData = encodeFunctionData({
+      abi: stockWalletAbi, functionName: 'invest', args: [finalPaths, finalV4Pools],
+    });
+
     let receipt;
     let txHash;
     const INVEST_ATTEMPTS = 3;
@@ -801,7 +810,7 @@ async function processInvestJob(job) {
         // Firmar + fan-out a todos los RPCs + verificar propagación.
         // Un solo nodo puede aceptar la TX y descartarla silenciosamente.
         txHash = await broadcastTxWithFanout({
-          ...request, nonce, gas: INV_TX_GAS, gasPrice: gasPriceWei,
+          to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: gasPriceWei,
         });
         let propagated = await verifyPropagation(txHash);
         let bump = 1n;
@@ -809,7 +818,7 @@ async function processInvestJob(job) {
           bump *= BigInt(Math.round(GAS_BUMP_FACTOR * 100));
           console.warn(`[executor] TX no propagada — rebroadcast con gas x${bump / 100n}`);
           txHash = await broadcastTxWithFanout({
-            ...request, nonce, gas: INV_TX_GAS, gasPrice: (gasPriceWei * bump) / 100n,
+            to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: (gasPriceWei * bump) / 100n,
           });
           propagated = await verifyPropagation(txHash);
         }
