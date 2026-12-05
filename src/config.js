@@ -22,12 +22,12 @@ export const LOG_LEVEL = optional('LOG_LEVEL', 'info');
 // --------------------------------------------------
 // Blockchain — BNB Chain (BSC Mainnet, Chain ID 56)
 // --------------------------------------------------
-export const BSC_RPC_URL = optional('BSC_RPC_URL', 'https://bsc-rpc.publicnode.com');
+export const BSC_RPC_URL = optional('BSC_RPC_URL', 'https://bsc.meowrpc.com');
 // RPCs de fallback en orden — el executor los rota al detectar fallas.
 // NOTA: bsc-dataseed.binance.org y otros nodos públicos capan eth_sendRawTransaction
 // en 16,777,216 gas. El invest mide ~23M → si el RPC primario capan, la TX nunca pasa.
 // Solo poner RPCs sin cap como primarios (publicnode, drpc, 1rpc).
-export const BSC_RPC_FALLBACKS = (optional('BSC_RPC_FALLBACKS', 'https://bsc.drpc.org,https://1rpc.io/bnb,https://bsc-rpc.publicnode.com'))
+export const BSC_RPC_FALLBACKS = (optional('BSC_RPC_FALLBACKS', 'https://bsc-rpc.publicnode.com,https://bsc.drpc.org,https://1rpc.io/bnb'))
   .split(',').map(s => s.trim()).filter(Boolean);
 export const CHAIN_ID = 56;
 export const UNISWAP_QUOTER_ADDRESS = required('UNISWAP_QUOTER_ADDRESS');

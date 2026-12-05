@@ -765,6 +765,39 @@ async function processInvestJob(job) {
     const investArgs = [finalPaths, finalV4Pools];
     console.log(`[executor] invest args: paths=${finalPaths.length}, v4Pools=${finalV4Pools.length}`);
 
+    // ===================== PRE-CHEQUEO DE GAS =====================
+    // Mide el gas REAL del invest eth_call y lo loggea siempre, miner o no.
+    let measuredGas = null;
+    try {
+      measuredGas = await publicClient.estimateGas({
+        account, to: contract, data: investData,
+      });
+      console.log(`[executor] GAS MEDIDO (eth_call estimateGas): ${measuredGas.toString()} units (${(Number(measuredGas) / 1e6).toFixed(2)}M)`);
+      await logActivity({
+        walletId, type: 'investment', action: 'GAS_MEASURED',
+        reason: `invest() consume ~${measuredGas.toString()} gas (${(Number(measuredGas) / 1e6).toFixed(2)}M). `+
+          `Límite por TX en BSC: 16777216 (16.77M). `+
+          (measuredGas > 16777216n ? 'EXCEDE el límite —TX imposible de minar (cap EIP-7825/Osaka).' : 'Dentro del límite.'),
+      });
+    } catch (e) {
+      const msg = String(e.shortMessage ?? e.message);
+      console.warn(`[executor] estimateGas falló: ${msg.slice(0,150)}`);
+    }
+    // Pre-validación dura: si INV_TX_GAS o el gas medido exceden el cap de BSC,
+    // no broadcastear TXs que es físicamente imposible minar.
+    const BSC_TX_GAS_CAP = 16_777_216n; // EIP-7825 (Osaka)
+    if (INV_TX_GAS > BSC_TX_GAS_CAP) {
+      const msg = `INVEST BLOQUEADO: INV_TX_GAS=${INV_TX_GAS} excede el límite de gas por TX de BSC ` +
+        `(${BSC_TX_GAS_CAP} = 16.77M, EIP-7825/Osaka). La TX no puede ser minada por ningún nodo. ` +
+        `Solución: setGasToken(USDC) + removeAsset en el contrato para bajar el gas del invest bajo 16.77M.` +
+        (measuredGas ? ` Gas real del invest actual: ~${(Number(measuredGas)/1e6).toFixed(1)}M.` : '');
+      console.error(`[executor] ${msg}`);
+      await rollbackNonce(chainId, account.address);
+      await logActivity({ walletId, type: 'investment', action: 'BLOCKED', reason: msg });
+      return { status: 'failed', reason: 'inv_tx_gas_exceeds_bsc_cap' };
+    }
+    // =================== FIN PRE-CHEQUEO DE GAS ====================
+
     let nonce = await getNextNonce(publicClient, chainId, account.address);
 
     let request;
@@ -826,9 +859,25 @@ async function processInvestJob(job) {
         if (!propagated) throw new Error(`TX ${txHash} no se propagó a ningún RPC tras 4 intentos`);
         console.log(`[executor] Invest TX sent (attempt ${attempt}): ${txHash}`);
 
-        receipt = await publicClient.waitForTransactionReceipt({
-          hash: txHash, timeout: TX_TIMEOUT_MS,
-        });
+        try {
+          receipt = await publicClient.waitForTransactionReceipt({
+            hash: txHash, timeout: TX_TIMEOUT_MS,
+          });
+        } catch (waitErr) {
+          // Timeout sin recibo = la TX nunca minó. Diagnóstico real:
+          if (INV_TX_GAS > BSC_TX_GAS_CAP) {
+            console.error(
+              `[executor] DIAGNOSTICO: INV_TX_GAS (${INV_TX_GAS}) excede el limite de gas por TX de BSC ` +
+              `(${BSC_TX_GAS_CAP} — EIP-7825/Osaka). La TX NO PUEDE SER MINADA por ningun nodo; ` +
+              `los RPCs que la aceptaron la descartan del mempool. "Timed out" es el sintoma, no la causa.`
+            );
+          }
+          const stillThere = await verifyPropagation(txHash);
+          console.error(
+            `[executor] Timeout esperando recibo de ${txHash}: la TX ${stillThere ? 'sigue en mempool (stuck)' : 'FUE DESCARTADA de todos los RPCs (nunca minara)'}`
+          );
+          throw waitErr;
+        }
         if (receipt.status === 'success') break;
 
         // The TX was mined and reverted. Reverting attempts consume gas —
