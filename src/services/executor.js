@@ -765,6 +765,11 @@ async function processInvestJob(job) {
     const investArgs = [finalPaths, finalV4Pools];
     console.log(`[executor] invest args: paths=${finalPaths.length}, v4Pools=${finalV4Pools.length}`);
 
+    // Calldata real del invest (necesario para estimateGas y para firmar la TX).
+    const investData = encodeFunctionData({
+      abi: stockWalletAbi, functionName: 'invest', args: [finalPaths, finalV4Pools],
+    });
+
     // ===================== PRE-CHEQUEO DE GAS =====================
     // Mide el gas REAL del invest eth_call y lo loggea siempre, miner o no.
     let measuredGas = null;
@@ -826,13 +831,9 @@ async function processInvestJob(job) {
     // Passing gas explicitly skips the node-side estimate.
     // INV_TX_GAS viene de config.js (default 4M — gas real medido ~3.3M)
 
-    // La request de simulateContract NO trae `to`/`data` (trae functionName/args):
-    // firmarla directo con account.signTransaction produce una TX con to=null y
-    // calldata 0x ("creación de contrato" vacía). Para el fan-out firmamos calldata
-    // concreto con encodeFunctionData.
-    const investData = encodeFunctionData({
-      abi: stockWalletAbi, functionName: 'invest', args: [finalPaths, finalV4Pools],
-    });
+    // NOTA: investData ya está definido arriba (antes del pre-chequeo de gas).
+    // La request de simulateContract NO trae `to`/`data` — por eso firmamos
+    // calldata concreto, no ...request.
 
     let receipt;
     let txHash;
