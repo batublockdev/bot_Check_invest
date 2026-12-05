@@ -762,9 +762,10 @@ async function processInvestJob(job) {
     const finalV4Pools = hasAnyV4 ? v4PoolsArray : [];
 
     console.log(`[executor] Assets: ${assets.length}, V4 pools: ${hasAnyV4} (explicit paths disabled: contract Path_invalido bug)`);
+    const investArgs = [finalPaths, finalV4Pools];
     console.log(`[executor] invest args: paths=${finalPaths.length}, v4Pools=${finalV4Pools.length}`);
 
-    const nonce = await getNextNonce(publicClient, chainId, account.address);
+    let nonce = await getNextNonce(publicClient, chainId, account.address);
 
     let request;
     try {
@@ -842,9 +843,23 @@ async function processInvestJob(job) {
         }
       } catch (sendError) {
         console.error(`[executor] Invest send error (attempt ${attempt}):`, sendError.shortMessage ?? sendError.message);
-        if (attempt === INVEST_ATTEMPTS) throw sendError;
-        // Bump gas so the retry replaces the stuck TX same-nonce.
-        nextGasBump();
+        // nonce too low => Redis quedó detrás del chain (TX de otra fuente minó
+        // con nuestro nonce). Forzar resync y reintentar con nonce fresco.
+        if (/nonce too low/i.test(sendError.message ?? '')) {
+          console.warn(`[executor] nonce too low — resync desde chain y reintento con nonce fresco`);
+          forceResync(chainId, account.address);
+          nonce = await getNextNonce(publicClient, chainId, account.address);
+        } else {
+          // Bump gas so the retry replaces the stuck TX same-nonce.
+          nextGasBump();
+        }
+        if (attempt === INVEST_ATTEMPTS) {
+          await logActivity({
+            walletId, type: 'investment', action: 'FAILED',
+            reason: `Invest send failed: ${sendError.shortMessage ?? sendError.message}`,
+          });
+          return { status: 'failed', reason: sendError.shortMessage ?? sendError.message };
+        }
       }
       // Backoff entre intentos — los reverts transitorios (slippage, liquidity)
       // se resuelven dejando pasar un par de bloques.
@@ -869,6 +884,10 @@ async function processInvestJob(job) {
     return { status: 'confirmed', txHash };
   } catch (err) {
     console.error(`[executor] Invest error:`, err.message);
+    await logActivity({
+      walletId, type: 'investment', action: 'FAILED',
+      reason: `Invest error: ${err.message}`,
+    });
     return { status: 'failed', reason: err.message };
   } finally {
     await releaseLock(lockKey);
