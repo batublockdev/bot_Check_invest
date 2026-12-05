@@ -771,22 +771,46 @@ async function processInvestJob(job) {
     });
 
     // ===================== PRE-CHEQUEO DE GAS =====================
-    // Mide el gas REAL del invest eth_call y lo loggea siempre, miner o no.
+    // NOTA: estimateGas normal falla con "Execution reverted 0x" cuando el
+    // investexcede el cap interno de eth_call del nodo (~16.7M) — la simulación
+    // muere por out-of-gas sin mensaje. Por eso medimos con eth_call e gas
+    // explícito incremental (mismo resultado, sin cap del nodo).
     let measuredGas = null;
-    try {
-      measuredGas = await publicClient.estimateGas({
-        account, to: contract, data: investData,
-      });
-      console.log(`[executor] GAS MEDIDO (eth_call estimateGas): ${measuredGas.toString()} units (${(Number(measuredGas) / 1e6).toFixed(2)}M)`);
+    let measureReverted = false;
+    const measureAt = async (gasUnits) => {
+      const res = await fetch(BSC_RPC_URL, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call',
+          params: [{ from: account.address, to: contract, data: investData, gas: '0x' + gasUnits.toString(16) }, 'latest'] }),
+        signal: AbortSignal.timeout(30_000),
+      }).then(r => r.json());
+      if (res.error) return { ok: false, reason: String(res.error.message ?? '').slice(0, 150) };
+      return { ok: true };
+    };
+    const MB = 1_000_000n;
+    for (let m = 4; m <= 48; m += 2) {
+      const r = await measureAt(BigInt(m) * MB);
+      if (r.ok) { measuredGas = BigInt(m) * MB; break; }
+      // "out of gas: gas required exceeds" = el call sí ejecuta pero necesita más gas → seguir subiendo
+      // "execution reverted" sin out-of-gas = revert real del contrato → parar
+      if (r.reason && !/out of gas|gas required exceeds/i.test(r.reason) && /revert/i.test(r.reason)) {
+        measureReverted = true;
+        console.warn(`[executor] Medición: revert real del contrato a ${m}M: ${r.reason}`);
+        break;
+      }
+    }
+    if (measureReverted) {
+      console.warn(`[executor] el invest revirtió en eth_call — se omite medición por gas`);
+    } else if (measuredGas) {
+      console.log(`[executor] GAS MEDIDO (eth_call con gas explícito): mínimo que pasa ≈ ${(Number(measuredGas) / 1e6).toFixed(0)}M`);
       await logActivity({
         walletId, type: 'investment', action: 'GAS_MEASURED',
-        reason: `invest() consume ~${measuredGas.toString()} gas (${(Number(measuredGas) / 1e6).toFixed(2)}M). `+
-          `Límite por TX en BSC: 16777216 (16.77M). `+
-          (measuredGas > 16777216n ? 'EXCEDE el límite —TX imposible de minar (cap EIP-7825/Osaka).' : 'Dentro del límite.'),
+        reason: `invest() consume ~${(Number(measuredGas) / 1e6).toFixed(1)}M gas (medido con eth_call incremental). `+
+          `Límite por TX en BSC: 16777216 (16.77M, EIP-7825/Osaka). `+
+          (measuredGas > 16777216n ? 'EXCEDE el límite — TX imposible de minar por ningún nodo.' : 'Dentro del límite.'),
       });
-    } catch (e) {
-      const msg = String(e.shortMessage ?? e.message);
-      console.warn(`[executor] estimateGas falló: ${msg.slice(0,150)}`);
+    } else {
+      console.warn(`[executor] No se pudo medir el gas (ningún nivel 4M-48M pasó eth_call)`);
     }
     // Pre-validación dura: si INV_TX_GAS o el gas medido exceden el cap de BSC,
     // no broadcastear TXs que es físicamente imposible minar.
