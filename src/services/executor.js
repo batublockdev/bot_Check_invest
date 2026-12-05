@@ -792,6 +792,7 @@ async function processInvestJob(job) {
     // INV_TX_GAS viene de config.js (default 4M — gas real medido ~3.3M)
 
     let receipt;
+    let txHash;
     const INVEST_ATTEMPTS = 3;
     resetGasBump();
     for (let attempt = 1; attempt <= INVEST_ATTEMPTS; attempt++) {
@@ -799,7 +800,7 @@ async function processInvestJob(job) {
         const gasPriceWei = await getMinGasPrice();
         // Firmar + fan-out a todos los RPCs + verificar propagación.
         // Un solo nodo puede aceptar la TX y descartarla silenciosamente.
-        let txHash = await broadcastTxWithFanout({
+        txHash = await broadcastTxWithFanout({
           ...request, nonce, gas: INV_TX_GAS, gasPrice: gasPriceWei,
         });
         let propagated = await verifyPropagation(txHash);
