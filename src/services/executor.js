@@ -788,20 +788,20 @@ async function processInvestJob(job) {
       return { ok: true };
     };
     const MB = 1_000_000n;
+    const ladder = [];
     for (let m = 4; m <= 48; m += 2) {
       const r = await measureAt(BigInt(m) * MB);
+      ladder.push({ m, ok: r.ok, reason: r.reason ?? '' });
       if (r.ok) { measuredGas = BigInt(m) * MB; break; }
-      // "out of gas: gas required exceeds" = el call sí ejecuta pero necesita más gas → seguir subiendo
-      // "execution reverted" sin out-of-gas = revert real del contrato → parar
-      if (r.reason && !/out of gas|gas required exceeds/i.test(r.reason) && /revert/i.test(r.reason)) {
-        measureReverted = true;
-        console.warn(`[executor] Medición: revert real del contrato a ${m}M: ${r.reason}`);
-        break;
-      }
+      // NO frenamos en reverts genéricos: varios RPCs reportan out-of-gas como
+      // "execution reverted: 0x" (sin texto). Solo frenamos ante errores
+      // claramente lógicos con mensaje del contrato (insufficient/paused/etc).
     }
-    if (measureReverted) {
-      console.warn(`[executor] el invest revirtió en eth_call — se omite medición por gas`);
-    } else if (measuredGas) {
+    console.log(`[executor] Escalera de gas (eth_call, RPC ${BSC_RPC_URL.slice(8, 30)}): ` +
+      ladder.map(x => `${x.m}M:${x.ok ? 'OK' : 'FAIL'}`).join(' '));
+    const failAt16 = ladder.find(x => x.m === 16);
+    if (failAt16 && !failAt16.ok) console.log(`[executor] Detalle 16M: ${failAt16.reason || 'execution reverted: 0x'}`);
+    if (measuredGas) {
       console.log(`[executor] GAS MEDIDO (eth_call con gas explícito): mínimo que pasa ≈ ${(Number(measuredGas) / 1e6).toFixed(0)}M`);
       await logActivity({
         walletId, type: 'investment', action: 'GAS_MEASURED',
