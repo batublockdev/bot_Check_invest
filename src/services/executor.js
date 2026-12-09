@@ -13,6 +13,7 @@ import {
   formatUnits,
   keccak256,
   encodeFunctionData,
+  toHex,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc } from 'viem/chains';
@@ -378,6 +379,79 @@ async function quoteBestV3(tokenIn, tokenOut, amountIn) {
 }
 
 // --------------------------------------------------
+// Route builder — mejores paths V3 multi-hop por asset
+// --------------------------------------------------
+// Diag on-chain 2026-12-08: NO existen pools directos USDT→{BTCB,ETH,NEAR,ZEC}
+// en ningún fee tier. Toda la liquidez va vía WBNB (fee 500). El auto-detect
+// del contrato solo prueba pares directos (_getBestRoute con 4 fee tiers) →
+// sin ruta → la TX completa revierte. Solución: el bot construye los paths
+// multi-hop aquí y los pasa en invest(paths[], v4Pools[][]). El contrato
+// guarda assetPath[token] al recibirlos.
+const WBNB_ADDRESS_EXEC = '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c';
+
+// Pools V4 conocidas (descubiertas 2026-12-08 via Uniswap trade-api, BSC):
+// Assets sin liquidez V3 alguna — única ruta es V4. El invest() auto-guarda
+// las pools que recibe (setV4PoolsInternal), así que incluirlas en el
+// calldata configura la ruta on-chain de una vez.
+// clave = token target (lowercase)
+const KNOWN_V4_POOLS = {
+  // FXLon: USDT -> FXLon, fee 0.25% (2500), tickSpacing 25, sin hooks
+  '0x9b8e987e6fec8cf1380c4dca7071e2c7853aeea1': [{
+    tokenIn: '0x55d398326f99059fF775485246999027B3197955',   // USDT
+    tokenOut: '0x9b8E987e6fEc8Cf1380C4dcA7071e2C7853AEEA1',  // FXLon
+    fee: 2500,
+    tickSpacing: 25,
+    hooks: '0x0000000000000000000000000000000000000000',
+  }],
+};
+
+const _feeHex = (fee) => fee.toString(16).padStart(6, '0');
+const _tkHex = (addr) => addr.toLowerCase().slice(2);
+const encodeV3Path = (addrs, fees) => '0x' + addrs.map(_tkHex).reduce(
+  (acc, t, i) => (i === 0 ? t : acc + _feeHex(fees[i - 1]) + t), ''
+);
+
+/**
+ * Encuentra el mejor path V3 (directo o vía WBNB) para base → target.
+ * @returns {{ path: string, amountOut: bigint, hops: number, fees: number[] } | null}
+ */
+async function buildBestRoutePath(baseToken, targetToken, amountIn) {
+  // 1) directo (4 fee tiers)
+  for (const fee of FEE_TIERS_V3) {
+    try {
+      const r = await publicClient.readContract({
+        address: UNISWAP_QUOTER_ADDRESS,
+        abi: quoterV2Abi,
+        functionName: 'quoteExactInputSingle',
+        args: [{ tokenIn: baseToken, tokenOut: targetToken, amountIn, fee, sqrtPriceLimitX96: 0n }],
+      });
+      if (r[0] > 0n) return { path: encodeV3Path([baseToken, targetToken], [fee]), amountOut: r[0], hops: 1, fees: [fee] };
+    } catch { /* pool no existe */ }
+  }
+  // 2) vía WBNB: base → WBNB → target
+  for (const fee1 of FEE_TIERS_V3) {
+    for (const fee2 of FEE_TIERS_V3) {
+      try {
+        const mid = await publicClient.readContract({
+          address: UNISWAP_QUOTER_ADDRESS,
+          abi: quoterV2Abi,
+          functionName: 'quoteExactInputSingle',
+          args: [{ tokenIn: baseToken, tokenOut: WBNB_ADDRESS_EXEC, amountIn, fee: fee1, sqrtPriceLimitX96: 0n }],
+        });
+        if (mid[0] === 0n) continue;
+        const path = encodeV3Path([baseToken, WBNB_ADDRESS_EXEC, targetToken], [fee1, fee2]);
+        const r = await publicClient.readContract({
+          address: UNISWAP_QUOTER_ADDRESS, abi: quoterV2Abi, functionName: 'quoteExactInput',
+          args: [path, amountIn],
+        });
+        if (r[0] > 0n) return { path, amountOut: r[0], hops: 2, fees: [fee1, fee2] };
+      } catch { /* hop no existe */ }
+    }
+  }
+  return null;
+}
+
+// --------------------------------------------------
 // Check ADGENT_ROLE
 // --------------------------------------------------
 
@@ -539,83 +613,180 @@ async function processSellJob(job) {
       return { status: 'simulated', reason: 'dry_run' };
     }
 
-    // Get nonce
-    const nonce = await getNextNonce(publicClient, chainId, account.address);
-    console.log(`[executor] Using nonce: ${nonce}`);
-
     const sellPath = assetPath && assetPath !== '0x' ? assetPath : '0x';
 
-    // Simulate
-    let request;
-    try {
-      const simResult = await publicClient.simulateContract({
-        address: contract,
-        abi: stockWalletAbi,
-        functionName: 'selltoken',
-        args: [token, sellPath, v4SellPools || []],
-        account,
-      });
-      request = simResult.request;
-    } catch (simError) {
-      console.error(`[executor] Simulation failed:`, simError.shortMessage ?? simError.message);
-      await rollbackNonce(chainId, account.address);
-      await updateExecutionRecord(execRecordId, {
-        status: 'failed',
-        error: `Simulation failed: ${simError.shortMessage ?? simError.message}`,
-      });
-      await logActivity({
-        walletId, type: 'sale', asset: token, assetSymbol: symbol,
-        action: 'FAILED', reason: `Simulation reverted: ${simError.shortMessage ?? simError.message}`,
-      });
-      return { status: 'failed', reason: 'simulation_reverted' };
-    }
+    // ============ FLUJO 2 TXs (anti-sandwich del contrato) ============
+    // El contrato nuevo exige confirmación en 2 bloques:
+    //   TX1 (bloque B): guarda triggerState{lastPrice, lastBlock} y retorna
+    //                   silenciosamente (sin evento, sin revert).
+    //   TX2 (bloque B+1 OBLIGATORIO): confirmed = ts.lastBlock == block.number-1
+    //                   → ejecuta la venta. En bloque > B+1 la señal caduca
+    //                   (delete triggerState + revert NotReadyToSell()).
+    // Estrategia: armar ambas TXs, enviar TX1 y en cuanto confirme disparar
+    // TX2 inmediatamente con fan-out + bump de gas para que mine en B+1.
+    // Si la señal caduca (NotReadyToSell), repetimos el par TX1/TX2 hasta
+    // MAX_SELL_PAIR_ATTEMPTS o hasta que el precio salga de la zona.
 
-    // Send
-    let txHash;
-    try {
-      txHash = await walletClient.writeContract({
-        ...request, nonce, gasPrice: await getMinGasPrice(),
-      });
-    } catch (sendError) {
-      console.error(`[executor] Send failed:`, sendError.shortMessage ?? sendError.message);
-      await rollbackNonce(chainId, account.address);
-      await updateExecutionRecord(execRecordId, {
-        status: 'failed',
-        error: `Send failed: ${sendError.shortMessage ?? sendError.message}`,
-      });
-      await logActivity({
-        walletId, type: 'sale', asset: token, assetSymbol: symbol,
-        action: 'FAILED', reason: `TX send failed: ${sendError.shortMessage ?? sendError.message}`,
-      });
-      return { status: 'failed', reason: 'send_failed' };
-    }
+    // Eventos de venta real (topic0) — distinguir señal de ejecución:
+    const SELL_EVENT_TOPICS = [
+      keccak256(toHex('StopLossTriggered(address,uint256,uint256,uint256)')),
+      keccak256(toHex('TakeProfitTriggered(address,uint256,uint256,uint256)')),
+    ];
 
-    console.log(`[executor] TX sent: ${txHash}`);
-
-    await updateExecutionRecord(execRecordId, {
-      status: 'sent', tx_hash: txHash, nonce,
-      sent_at: new Date().toISOString(),
+    const sellData = encodeFunctionData({
+      abi: stockWalletAbi,
+      functionName: 'selltoken',
+      args: [token, sellPath, v4SellPools || []],
     });
 
-    // Wait for receipt
-    const receipt = await publicClient.waitForTransactionReceipt({
-      hash: txHash, timeout: TX_TIMEOUT_MS,
-    });
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitNextBlock = async (afterBlock, timeoutMs = 20_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const b = await publicClient.getBlockNumber();
+        if (b > afterBlock) return b;
+        await sleep(500);
+      }
+      return null;
+    };
 
-    if (receipt.status !== 'success') {
-      console.error(`[executor] TX reverted: ${txHash}`);
-      await updateExecutionRecord(execRecordId, { status: 'failed', error: `TX reverted: ${txHash}` });
-      await logActivity({
-        walletId, type: 'sale', asset: token, assetSymbol: symbol,
-        action: 'FAILED', reason: `TX reverted: ${txHash}`, txHash,
-      });
-      return { status: 'failed', reason: 'tx_reverted' };
+    const MAX_SELL_PAIR_ATTEMPTS = 3;
+    let sold = false;
+    let finalTxHash = null;
+    let finalReceipt = null;
+
+    for (let pair = 1; pair <= MAX_SELL_PAIR_ATTEMPTS && !sold; pair++) {
+      // ---------- FASE 1: TX de señal (o reutilizar señal existente) ----------
+      let signalBlock = null;
+      const ts = await readContract(contract, 'triggerState', [token]);
+      const tsLastBlock = BigInt(ts[1] ?? 0n);
+
+      if (tsLastBlock > 0n) {
+        // Señal ya guardada on-chain de una corrida previa de este job.
+        // Reutilizamos si sigue fresca (sigue en zona ±1 bloque); si no, TX1.
+        const latest = await publicClient.getBlockNumber();
+        if (tsLastBlock >= latest - 1n) {
+          signalBlock = tsLastBlock;
+          console.log(`[executor] Señal existente reutilizada (bloque ${signalBlock})`);
+        }
+      }
+
+      if (signalBlock === null) {
+        const tx1Nonce = await getNextNonce(publicClient, chainId, account.address);
+        console.log(`[executor] TX1 (señal) nonce ${tx1Nonce} intento par ${pair}`);
+        try {
+          const tx1Hash = await broadcastTxWithFanout({
+            to: contract, data: sellData, nonce: tx1Nonce,
+            gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
+            gasPrice: await getMinGasPrice(),
+          });
+          const r1 = await publicClient.waitForTransactionReceipt({
+            hash: tx1Hash, timeout: TX_TIMEOUT_MS,
+          });
+          if (r1.status !== 'success') {
+            // Revert en fase 1 = precio fuera de zona o estado cambiado.
+            console.error(`[executor] TX1 revertida: ${tx1Hash}`);
+            forceResync(chainId, account.address);
+            break;
+          }
+          forceResync(chainId, account.address);
+          signalBlock = r1.blockNumber;
+          console.log(`[executor] TX1 señal confirmada en bloque ${signalBlock}`);
+        } catch (e1) {
+          console.error(`[executor] TX1 error: ${e1.shortMessage ?? e1.message}`);
+          forceResync(chainId, account.address);
+          break;
+        }
+      }
+
+      // ---------- FASE 2: TX de ejecución en bloque signalBlock + 1 ----------
+      // Esperar al bloque siguiente y disparar TX2 con gas bumped para ganar
+      // la ventana de 1 bloque (~3s en BSC).
+      const nextBlk = await waitNextBlock(signalBlock, 15_000);
+      if (nextBlk === null || nextBlk > signalBlock + 1n) {
+        // Nos pasamos de ventana — la señal caduca. Repetir el par.
+        console.warn(`[executor] Ventana perdida (next=${nextBlk}, señal=${signalBlock}) — re-armando`);
+        continue;
+      }
+
+      // TX2 con gasPrice bumped (+50%) para prioridad en el bloque
+      const tx2Nonce = await getNextNonce(publicClient, chainId, account.address);
+      const gp2 = (await getMinGasPrice()) * 3n / 2n;
+      let mined = false;
+      try {
+        const tx2Hash = await broadcastTxWithFanout({
+          to: contract, data: sellData, nonce: tx2Nonce,
+          gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
+          gasPrice: gp2,
+        });
+        const r2 = await publicClient.waitForTransactionReceipt({
+          hash: tx2Hash, timeout: TX_TIMEOUT_MS,
+        });
+        forceResync(chainId, account.address);
+        if (r2.status === 'success') {
+          // Confirmar que de verdad vendió: evento de venta en el receipt.
+          const hasSellEvent = (r2.logs ?? []).some((l) =>
+            SELL_EVENT_TOPICS.includes((l.topics ?? [])[0]));
+          if (hasSellEvent) {
+            sold = true;
+            finalTxHash = tx2Hash;
+            finalReceipt = r2;
+            console.log(`[executor] ✓ VENTA confirmada en bloque ${r2.blockNumber}: ${tx2Hash}`);
+          } else {
+            // Éxito sin evento = otra señal guardada (precio seguía en zona);
+            // tratar este bloque como nueva señal y disparar de nuevo YA.
+            console.warn(`[executor] TX2 éxito sin evento de venta — re-armando desde bloque ${r2.blockNumber}`);
+            signalBlock = r2.blockNumber;
+            // segundo disparo inmediato (bloque + 1)
+            const tx3Nonce = await getNextNonce(publicClient, chainId, account.address);
+            const nextBlk2 = await waitNextBlock(signalBlock, 15_000);
+            if (nextBlk2 !== null && nextBlk2 <= signalBlock + 1n) {
+              const tx3Hash = await broadcastTxWithFanout({
+                to: contract, data: sellData, nonce: tx3Nonce,
+                gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
+                gasPrice: (await getMinGasPrice()) * 3n / 2n,
+              });
+              const r3 = await publicClient.waitForTransactionReceipt({
+                hash: tx3Hash, timeout: TX_TIMEOUT_MS,
+              });
+              if (r3.status === 'success' &&
+                  (r3.logs ?? []).some((l) => SELL_EVENT_TOPICS.includes((l.topics ?? [])[0]))) {
+                sold = true;
+                finalTxHash = tx3Hash;
+                finalReceipt = r3;
+                console.log(`[executor] ✓ VENTA confirmada en bloque ${r3.blockNumber}: ${tx3Hash}`);
+              }
+            }
+          }
+        } else {
+          console.error(`[executor] TX2 revertida: ${tx2Hash}`);
+          // NotReadyToSell = precio salió de zona → parar limpio.
+          break;
+        }
+      } catch (e2) {
+        console.error(`[executor] TX2 error: ${e2.shortMessage ?? e2.message}`);
+        forceResync(chainId, account.address);
+        continue; // re-armar el par
+      }
     }
 
-    console.log(`[executor] ✓ TX confirmed at block ${receipt.blockNumber}`);
+    if (!sold) {
+      const reason = 'No se pudo ejecutar la venta tras las señales anti-sandwich (ventana 2 bloques)';
+      await updateExecutionRecord(execRecordId, { status: 'failed', error: reason });
+      await logActivity({
+        walletId, type: 'sale', asset: token, assetSymbol: symbol,
+        action: 'FAILED', reason,
+      });
+      return { status: 'failed', reason: 'sell_window_failed' };
+    }
+
+    const receipt = finalReceipt;
+    const txHash = finalTxHash;
+
+    console.log(`[executor] ✓ VENTA ejecutada en bloque ${receipt.blockNumber}`);
 
     await updateExecutionRecord(execRecordId, {
-      status: 'confirmed', confirmed_at: new Date().toISOString(),
+      status: 'confirmed', tx_hash: txHash, confirmed_at: new Date().toISOString(),
     });
 
     await logActivity({
@@ -735,40 +906,91 @@ async function processInvestJob(job) {
     }
 
     // Check which assets have V4 pools configured on-chain
-    // NOTE: explicit V3 paths are disabled — the deployed contract reverses
-    // with Path_invalido() for any path >= 20 bytes (buggy getLastAddress
-    // check: "length >= 20" instead of "< 20"). Until the contract is
-    // redeployed, only empty paths + V4 pools are safe.
+    // Contrato nuevo: getV4Pools()/getV4SellPools() ya NO existen — quedaron
+    // los getters públicos por (key, index): v4BuyPoolsByToken(token, i)
+    // y v4SellPoolsByToken(token, i). Cada llamada devuelve UN elemento como
+    // tupla de 5 valores. Reconstruimos el array con try/catch hasta el primer
+    // índice vacío.
+    const V4_POOL_EMPTY = (p) => !p || (p[0] ?? p.tokenIn) === undefined ||
+      getAddress(String(p[0] ?? p.tokenIn)) === '0x0000000000000000000000000000000000000000';
+    const readV4PoolsFor = async (token, getter) => {
+      const pools = [];
+      for (let i = 0; i < 20; i++) {
+        try {
+          const p = await readContract(contract, getter, [token, BigInt(i)]);
+          if (V4_POOL_EMPTY(p)) break;
+          pools.push({
+            tokenIn: getAddress(String(p[0] ?? p.tokenIn)),
+            tokenOut: getAddress(String(p[1] ?? p.tokenOut)),
+            fee: Number(p[2] ?? p.fee),
+            tickSpacing: Number(p[3] ?? p.tickSpacing),
+            hooks: getAddress(String(p[4] ?? p.hooks)),
+          });
+        } catch { break; }
+      }
+      return pools;
+    };
+
     const v4PoolsArray = [];
-    const paths = [];
+    const builtPaths = [];        // mejores paths V3 por asset (directo o via WBNB)
     let hasAnyV4 = false;
+    let noRouteAssets = [];
 
-    for (const token of assets) {
-      let v4Pools = [];
-
-      try {
-        v4Pools = await readContract(contract, 'getV4Pools', [token]);
-        if (!v4Pools) v4Pools = [];
-        if (v4Pools.length > 0) hasAnyV4 = true;
-      } catch { /* no V4 pools */ }
-
+    for (let i = 0; i < assets.length; i++) {
+      const token = assets[i];
+      let v4Pools = await readV4PoolsFor(token, 'v4BuyPoolsByToken');
+      // Si on-chain no hay pools V4 pero conocemos una para este token
+      // (descubierta via trade-api), inyectarla: invest() las auto-guarda.
+      const knownPools = KNOWN_V4_POOLS[token.toLowerCase()];
+      if (v4Pools.length === 0 && knownPools) {
+        v4Pools = knownPools;
+        console.log(`[executor] ${token.slice(0, 8)}... sin pools V4 on-chain — usando pools conocidas (fee ${knownPools[0].fee}, ts ${knownPools[0].tickSpacing})`);
+      }
+      if (v4Pools.length > 0) hasAnyV4 = true;
       v4PoolsArray.push(v4Pools);
-      paths.push('0x');
+
+      // Monto estimado para este asset: allocation % del balance base
+      // (solo se usa para el quote de elección de ruta, el contrato reparte el real)
+      let amountEst = baseBal / BigInt(assets.length || 1);
+      try {
+        const cfg = await readContract(contract, 'assetConfig', [token]);
+        amountEst = (baseBal * BigInt(cfg[0])) / 10000n;
+      } catch { /* fallback a quinta parte */ }
+      if (amountEst === 0n) amountEst = 10n ** 17n; // 0.1 base mínimo para el quote
+
+      const route = await buildBestRoutePath(base, token, amountEst);
+      if (route) {
+        builtPaths.push(route.hops > 1 ? route.path : '0x'); // pool directo → auto-detect (más barato)
+        console.log(`[executor] Ruta ${route.hops === 1 ? 'directo' : 'via WBNB ' + route.fees.join('/')} para ${token.slice(0, 8)}... out=${formatUnits(route.amountOut, 18)}`);
+      } else {
+        builtPaths.push('0x'); // sin ruta V3 → V4 (si hay pools) o falla ese asset
+        noRouteAssets.push(token);
+        console.warn(`[executor] Sin ruta V3 para ${token.slice(0, 8)}... — dependerá de V4 o fallará el swap individual`);
+      }
     }
 
-    // Never pass explicit paths (see note above): pass [] so the contract
-    // uses V3 auto-detect, or per-asset V4 pools when configured on-chain.
-    const finalPaths = [];
+    // Paths finales: SOLO los multi-hop no vacíos. El contrato mapea cada path
+    // por getLastAddress(path[i]) → assetPath[tokenOut], así que el vacío ('0x')
+    // revierte con BadPath() — no se deben enviar entradas vacías. Los assets
+    // con pool directo usan auto-detect del contrato (assetPath vacío = directo).
+    // IMPORTANTE: los paths multi-hop van a nombres de asset que no tienen pool
+    // directo; los que van vacíos deben tener V4 pools o fallarán por-asset
+    // (revert no-block: amountNotInvested acumula).
+    const finalPaths = builtPaths.filter((p) => p.length > 2);
     const finalV4Pools = hasAnyV4 ? v4PoolsArray : [];
+    const hasAnyCustomPath = finalPaths.length > 0;
 
-    console.log(`[executor] Assets: ${assets.length}, V4 pools: ${hasAnyV4} (explicit paths disabled: contract Path_invalido bug)`);
+    console.log(`[executor] Assets: ${assets.length}, V4 pools: ${hasAnyV4}, paths multi-hop: ${finalPaths.length}, sin ruta V3: ${noRouteAssets.length}`);
     const investArgs = [finalPaths, finalV4Pools];
     console.log(`[executor] invest args: paths=${finalPaths.length}, v4Pools=${finalV4Pools.length}`);
 
     // Calldata real del invest (necesario para estimateGas y para firmar la TX).
-    const investData = encodeFunctionData({
+    const baseInvestData = encodeFunctionData({
       abi: stockWalletAbi, functionName: 'invest', args: [finalPaths, finalV4Pools],
     });
+    let investData = baseInvestData; // mutable: el fallback de paths lo reescribe
+    let curPaths = finalPaths;              // paths activos en cada intento
+    let usingCustomPaths = false;           // fallback ya activado?
 
     // ===================== PRE-CHEQUEO DE GAS =====================
     // NOTA: estimateGas normal falla con "Execution reverted 0x" cuando el
@@ -910,7 +1132,7 @@ async function processInvestJob(job) {
         console.error(`[executor] Invest TX reverted: ${txHash} (attempt ${attempt})`);
         // Detalle completo del revert: gas provisto, gas quemado, % y motivo
         const gasUsed = receipt.gasUsed ?? 0n;
-        const gasProvided = BigInt(gas);
+        const gasProvided = INV_TX_GAS;
         const gasPct = gasProvided > 0n ? `${((gasUsed * 100n) / gasProvided).toString()}%` : '?';
         let revertReason = '';
         try {
@@ -927,6 +1149,43 @@ async function processInvestJob(job) {
           `gas provisto: ${gasProvided.toString()} | gas consumido: ${gasUsed.toString()} (${gasPct}) | ` +
           `nonce: ${nonce}${revertReason}`;
         console.error(`[executor] ${revertDetail}`);
+        // FALLBACK de paths: si falló, re-construir rutas con quotes frescos
+        // (precio pudo moverse y el path guardado quedó viejo). Si el rebuild
+        // no produce paths multi-hop, dejar auto-detect para los restantes.
+        if (!usingCustomPaths && hasAnyCustomPath) {
+          console.log(`[executor] Activando fallback: reconstruyendo rutas con quotes frescos...`);
+          usingCustomPaths = true;
+          const rebuilt = [];
+          for (let i = 0; i < assets.length; i++) {
+            let amountEst = baseBal / BigInt(assets.length || 1);
+            try {
+              const cfg = await readContract(contract, 'assetConfig', [assets[i]]);
+              amountEst = (baseBal * BigInt(cfg[0])) / 10000n;
+            } catch { /* fallback */ }
+            if (amountEst === 0n) amountEst = 10n ** 17n;
+            const route = await buildBestRoutePath(base, assets[i], amountEst);
+            rebuilt.push(route && route.hops > 1 ? route.path : '0x');
+          }
+          if (rebuilt.some((p) => p.length > 2)) {
+            curPaths = rebuilt;
+            investData = encodeFunctionData({
+              abi: stockWalletAbi, functionName: 'invest', args: [curPaths, finalV4Pools],
+            });
+            try {
+              await publicClient.simulateContract({
+                address: contract, abi: stockWalletAbi, functionName: 'invest',
+                args: [curPaths, finalV4Pools], account,
+              });
+            } catch (pf) {
+              console.warn(`[executor] Fallback paths también revierte (${pf.shortMessage ?? pf.message}) — volviendo a auto-detect`);
+              curPaths = assets.map(() => '0x');
+              investData = baseInvestData;
+            }
+          } else {
+            curPaths = assets.map(() => '0x');
+            investData = baseInvestData;
+          }
+        }
         if (attempt === INVEST_ATTEMPTS) {
           await logActivity({
             walletId, type: 'investment', action: 'FAILED',
