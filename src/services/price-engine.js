@@ -109,7 +109,12 @@ async function quoteMarket(market) {
     abi: erc20Abi,
     functionName: 'decimals',
   }).catch(() => 18);
-  const refAmount = 10n ** BigInt(decimals);
+  // FIX 2026-12-10: antes se cotizaba 1 unidad completa (10**decimals) como
+  // refAmount. El price impact de ese trade ficticio (decenas de miles de USD
+  // para tokens caros) distorsionaba el snapshot: SLs falsos de ~3% vs la
+  // revalidación del executor con el balance real (-0.4%). Se usa 0.01
+  // unidades para obtener un precio ≈ spot sin slippage simulado.
+  const refAmount = decimals > 2n ? 10n ** (BigInt(decimals) - 2n) : 1n;
 
   // V3 quote
   const v3Result = await quoteBestV3(tokenIn, tokenOut, refAmount);
