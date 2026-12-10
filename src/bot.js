@@ -470,7 +470,7 @@ async function processToken(token, baseToken, baseDecimals) {
     address: STOCK_ADDRESS,
     abi: stockWalletAbi,
     functionName: 'selltoken',
-    args: [token, '0x'],
+    args: [token, '0x', []],
     account,
   });
 

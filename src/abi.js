@@ -1,14 +1,18 @@
 import { parseAbi, parseAbiItem } from 'viem';
 
+const v4PoolTuple = '(address tokenIn, address tokenOut, uint24 fee, int24 tickSpacing, address hooks)';
+
 export const stockWalletAbi = parseAbi([
   'function usdc() view returns (address)',
   'function assets(uint256) view returns (address)',
   'function assetPosition(address) view returns (uint256 amount, uint256 invested)',
   'function assetConfig(address) view returns (uint256 allocationBps, uint256 stopLossBps, uint256 takeProfitBps)',
-  'function ADGENT_ROLE() view returns (bytes32)',
-  'function hasRole(bytes32 role, address account) view returns (bool)',
-  'function selltoken(address _token, bytes _path)',
-  'function invest(bytes[] _path)',
+  'function manipWindow() view returns (uint32)',
+  'function manipTolBps() view returns (uint256)',
+  'function paused() view returns (bool)',
+  'function tradingPaused() view returns (bool)',
+  `function selltoken(address _token, bytes _path, ${v4PoolTuple}[] _v4Pools)`,
+  `function invest(bytes[] _path, ${v4PoolTuple}[][] _v4Pools)`,
   'function ADGENT_ROLE() view returns (bytes32)',
   'function hasRole(bytes32 role, address account) view returns (bool)',
 ]);

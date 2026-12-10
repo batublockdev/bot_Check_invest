@@ -645,19 +645,17 @@ async function processSellJob(job) {
       }
     }
 
-    // ============ FLUJO 2 TXs (anti-sandwich del contrato) ============
-    // El contrato nuevo exige confirmación en 2 bloques:
-    //   TX1 (bloque B): guarda triggerState{lastPrice, lastBlock} y retorna
-    //                   silenciosamente (sin evento, sin revert).
-    //   TX2 (bloque B+1 OBLIGATORIO): confirmed = ts.lastBlock == block.number-1
-    //                   → ejecuta la venta. En bloque > B+1 la señal caduca
-    //                   (delete triggerState + revert NotReadyToSell()).
-    // Estrategia: armar ambas TXs, enviar TX1 y en cuanto confirme disparar
-    // TX2 inmediatamente con fan-out + bump de gas para que mine en B+1.
-    // Si la señal caduca (NotReadyToSell), repetimos el par TX1/TX2 hasta
-    // MAX_SELL_PAIR_ATTEMPTS o hasta que el precio salga de la zona.
+    // ============ FLUJO 1 TX (contrato TWAP v2) ============
+    // El contrato v2 elimino la confirmacion de 2 bloques (triggerState ya no existe).
+    // selltoken ahora ejecuta la venta EN LA MISMA TX con un piso TWAP adaptativo:
+    //   - minimumOut = max(quoteTWAP x (1 - manipTolBps - impacto), calculo mecanico)
+    //   - un dump manipulado de 1 bloque deja el spot muy por debajo del TWAP
+    //     -> la TX revierte (anti-sandwich) -> el bot reintenta en el proximo ciclo,
+    //        cuando la ventana TWAP (manipWindow, default 180s) incorporo el movimiento.
+    // Por eso: 1 broadcast, y si revierte por minimumOut NO reintentamos inmediato
+    // (queimar gas no cambia nada hasta que el TWAP se actualice).
 
-    // Eventos de venta real (topic0) — distinguir señal de ejecución:
+    // Eventos de venta real (topic0):
     const SELL_EVENT_TOPICS = [
       keccak256(toHex('StopLossTriggered(address,uint256,uint256,uint256)')),
       keccak256(toHex('TakeProfitTriggered(address,uint256,uint256,uint256)')),
@@ -669,163 +667,70 @@ async function processSellJob(job) {
       args: [token, sellPath, v4SellPools || []],
     });
 
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    // Presupuesto de gas por job de venta: abortar limpio si se agota (los
-    // retries de TX1/TX2 queman BNB; el SL re-triggerea en el próximo ciclo).
-    const SELL_GAS_BUDGET_WEI = 500000n * 10n ** 9n; // 0.0005 BNB
-    let gasSpent = 0n;
-    const budgetLeft = () => gasSpent < SELL_GAS_BUDGET_WEI;
-
-    const MAX_SELL_PAIR_ATTEMPTS = 3;
+    const sellNonce = await getNextNonce(publicClient, chainId, account.address);
     let sold = false;
     let finalTxHash = null;
     let finalReceipt = null;
-    let tx1Broadcast = false; // TX1+TX2 ya broadcasteados juntos en esta iteracion
 
-    for (let pair = 1; pair <= MAX_SELL_PAIR_ATTEMPTS && !sold; pair++) {
-      if (!budgetLeft()) {
-        console.warn(`[executor] Presupuesto de gas agotado (${Number(gasSpent)/1e9}/500 gwei-wei BNB) — abortando job de venta`);
-        break;
-      }
-      // ---------- FASE 1: TX de señal (o reutilizar señal existente) ----------
-      let signalBlock = null;
-      const ts = await readContract(contract, 'triggerState', [token]);
-      const tsLastBlock = BigInt(ts[1] ?? 0n);
+    try {
+      const sellHash = await broadcastTxWithFanout({
+        to: contract,
+        data: sellData,
+        nonce: sellNonce,
+        gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
+        gasPrice: await getMinGasPrice(),
+      });
+      console.log(`[executor] selltoken v2 (1 TX) broadcast, nonce ${sellNonce}`);
 
-      if (tsLastBlock > 0n) {
-        // Señal ya guardada on-chain de una corrida previa de este job.
-        // Reutilizamos si sigue fresca (sigue en zona ±1 bloque); si no, TX1.
-        const latest = await publicClient.getBlockNumber();
-        if (tsLastBlock >= latest - 1n) {
-          signalBlock = tsLastBlock;
-          console.log(`[executor] Señal existente reutilizada (bloque ${signalBlock})`);
-        }
-      }
-      // ¿TX1 (y TX2) ya salieron juntos en esta iteracion?
-      tx1Broadcast = (signalBlock === null);
+      const receipt = await publicClient.waitForTransactionReceipt({
+        hash: sellHash, timeout: TX_TIMEOUT_MS,
+      });
+      forceResync(chainId, account.address);
 
-      if (signalBlock === null) {
-        const tx1Nonce = await getNextNonce(publicClient, chainId, account.address);
-        console.log(`[executor] TX1 (señal) nonce ${tx1Nonce} intento par ${pair}`);
-        try {
-          // FIX 2026-12-09: TX2 debe minar en bloque TX1+1. Esperar el receipt
-          // de TX1 (polling RPC, ~2-4 s) llegaba tarde y TX2 caía en B+2/B+3
-          // → ventana caducada (delta 2/3/4 verificado on-chain). Fix: firmar
-          // TX2 YA con nonce consecutivo + gas bumped y broadcastear ambos
-          // inmediatamente; los receipts se esperan al final.
-          const tx1GasPrice = await getMinGasPrice();
-          const gp2 = (tx1GasPrice * 3n) / 2n;
-          const tx2Nonce = tx1Nonce + 1n;
-          const tx1Hash = await broadcastTxWithFanout({
-            to: contract, data: sellData, nonce: tx1Nonce,
-            gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
-            gasPrice: tx1GasPrice,
-          });
-          const tx2Hash = await broadcastTxWithFanout({
-            to: contract, data: sellData, nonce: tx2Nonce,
-            gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
-            gasPrice: gp2,
-          });
-          console.log(`[executor] Par TX1/TX2 broadcast seguido (nonces ${tx1Nonce}/${tx2Nonce}, TX2 gp x1.5)`);
-          let r1, r2;
-          try {
-            r1 = await publicClient.waitForTransactionReceipt({ hash: tx1Hash, timeout: TX_TIMEOUT_MS });
-            r2 = await publicClient.waitForTransactionReceipt({ hash: tx2Hash, timeout: TX_TIMEOUT_MS });
-          } catch (waitErr) {
-            console.error(`[executor] Timeout esperando receipts del par: ${waitErr.message?.slice(0, 120)}`);
-            forceResync(chainId, account.address);
-            break;
-          }
-          forceResync(chainId, account.address);
-          gasSpent += (r2.gasUsed ?? 0n) * (r2.effectiveGasPrice ?? 0n);
-          if (r1.status !== 'success') {
-            console.error(`[executor] TX1 revertida: ${tx1Hash}`);
-            break;
-          }
-          signalBlock = r1.blockNumber;
-          console.log(`[executor] TX1 blk ${r1.blockNumber} | TX2 blk ${r2.blockNumber} | delta ${r2.blockNumber - r1.blockNumber}`);
-          if (r2.status === 'success') {
-            const hasSellEvent = (r2.logs ?? []).some((l) =>
-              SELL_EVENT_TOPICS.includes((l.topics ?? [])[0]));
-            if (hasSellEvent) {
-              sold = true;
-              finalTxHash = tx2Hash;
-              finalReceipt = r2;
-              console.log(`[executor] ✓ VENTA confirmada en bloque ${r2.blockNumber}: ${tx2Hash}`);
-              break;
-            }
-            // Sin evento = ventana/u otro fallo silencioso; re-armando el par.
-            console.warn(`[executor] TX2 éxito sin evento de venta (delta ${r2.blockNumber - r1.blockNumber}) — re-armando el par`);
-            continue;
-          }
-          console.error(`[executor] TX2 revertida (delta ${r2.blockNumber - r1.blockNumber}): ${tx2Hash}`);
-          continue; // re-armar el par
-        } catch (e1) {
-          console.error(`[executor] TX1/TX2 error: ${e1.shortMessage ?? e1.message}`);
-          forceResync(chainId, account.address);
-          break;
-        }
-      }
-
-      // ---------- FASE 2: TX de ejecución (solo si TX1 venía de una señal
-      // reutilizada on-chain). Si TX1 fue broadcasteada recién arriba, TX2 ya
-      // salió en el mismo pase con nonce consecutivo → skip directo. ----------
-      if (tx1Broadcast) {
-        // Ya manejado dentro del bloque de TX1 (par seguido).
-        continue;
-      }
-      if (!budgetLeft()) break;
-
-      // TX2 con gasPrice bumped (+50%) para prioridad en el bloque
-      const tx2Nonce = await getNextNonce(publicClient, chainId, account.address);
-      const gp2 = (await getMinGasPrice()) * 3n / 2n;
-      let mined = false;
-      try {
-        const tx2Hash = await broadcastTxWithFanout({
-          to: contract, data: sellData, nonce: tx2Nonce,
-          gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
-          gasPrice: gp2,
-        });
-        const r2 = await publicClient.waitForTransactionReceipt({
-          hash: tx2Hash, timeout: TX_TIMEOUT_MS,
-        });
-        forceResync(chainId, account.address);
-        gasSpent += (r2.gasUsed ?? 0n) * (r2.effectiveGasPrice ?? 0n);
-        if (r2.status === 'success') {
-          // Confirmar que de verdad vendió: evento de venta en el receipt.
-          const hasSellEvent = (r2.logs ?? []).some((l) =>
-            SELL_EVENT_TOPICS.includes((l.topics ?? [])[0]));
-          if (hasSellEvent) {
-            sold = true;
-            finalTxHash = tx2Hash;
-            finalReceipt = r2;
-            console.log(`[executor] ✓ VENTA confirmada en bloque ${r2.blockNumber}: ${tx2Hash}`);
-          } else {
-            // Éxito sin evento = otra señal guardada (precio seguía en zona):
-            // el loop del par TX1/TX2 re-armanda sola en la próxima iteración
-            // (triggerState reutilizable si sigue fresca).
-            console.warn(`[executor] TX2 éxito sin evento de venta — re-armando el par`);
-          }
+      if (receipt.status === 'success') {
+        const hasSellEvent = (receipt.logs ?? []).some((l) =>
+          SELL_EVENT_TOPICS.includes((l.topics ?? [])[0]));
+        if (hasSellEvent) {
+          sold = true;
+          finalTxHash = sellHash;
+          finalReceipt = receipt;
+          console.log(`[executor] ✓ VENTA confirmada en bloque ${receipt.blockNumber}: ${sellHash}`);
         } else {
-          console.error(`[executor] TX2 revertida: ${tx2Hash}`);
-          // NotReadyToSell = precio salió de zona → parar limpio.
-          break;
+          // Éxito sin evento de venta (no esperado en v2 — el contrato ahora
+          // revierte en vez de guardar señales). Tratar como fallo.
+          console.warn('[executor] TX exitosa sin evento de venta — marcando failed');
         }
-      } catch (e2) {
-        console.error(`[executor] TX2 error: ${e2.shortMessage ?? e2.message}`);
-        forceResync(chainId, account.address);
-        continue; // re-armar el par
+      } else {
+        console.error(`[executor] selltoken revertida: ${sellHash}`);
+      }
+    } catch (e) {
+      console.error(`[executor] selltoken error: ${e.shortMessage ?? e.message}`);
+      forceResync(chainId, account.address);
+      // Detectar revert por piso TWAP (minimumOut / V3TooLittleReceived):
+      // el TWAP aun no incorpora el movimiento. NO reintentar ahora.
+      const msg = String(e.shortMessage ?? e.message ?? '');
+      if (/minimum|TooLittle|TooMuchSlippage|revert/i.test(msg)) {
+        await updateExecutionRecord(execRecordId, {
+          status: 'failed',
+          error: 'Blocked by TWAP floor (manipulation guard) — will retry next cycle',
+        });
+        await logActivity({
+          walletId, type: 'sale', asset: token, assetSymbol: symbol,
+          action: 'FAILED',
+          reason: 'TWAP floor blocked sell (likely manipulation) — retry next cycle',
+        });
+        return { status: 'retry_later', reason: 'twap_floor_blocked' };
       }
     }
 
     if (!sold) {
-      const reason = 'No se pudo ejecutar la venta tras las señales anti-sandwich (ventana 2 bloques)';
+      const reason = 'La venta no se ejecuto (revert o sin evento de venta)';
       await updateExecutionRecord(execRecordId, { status: 'failed', error: reason });
       await logActivity({
         walletId, type: 'sale', asset: token, assetSymbol: symbol,
         action: 'FAILED', reason,
       });
-      return { status: 'failed', reason: 'sell_window_failed' };
+      return { status: 'failed', reason: 'sell_failed' };
     }
 
     const receipt = finalReceipt;
