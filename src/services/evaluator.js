@@ -189,9 +189,89 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
     return { action: 'HOLD', reason };
   }
 
-  // Trigger detected — enqueue with dedup (NO cooldown: un SL real violado
-  // no debe esperar; si revalida y cancela, el próximo ciclo re-dispara
-  // con el dedup de 5 min como único freno).
+  // ---- CONFIRMACIÓN con quote real (unificación con el executor) ----
+  // El snapshot es lineal (precio por unidad, sin slippage) y dispara en la
+  // frontera; el executor revalida con QuoterV2 sobre el balance real.
+  // Re-cotizamos YA con el mismo método: solo encolamos si el número real
+  // confirma el trigger. Termina el loop trigger->cancel->retrigger.
+  const usdcToken = getAddress(await readContract(contractAddress, 'usdc'));
+  let freshBest = null;
+  for (const fee of FEE_TIERS_V3) {
+    try {
+      const r = await publicClient.readContract({
+        address: UNISWAP_QUOTER_ADDRESS,
+        abi: quoterV2Abi,
+        functionName: 'quoteExactInputSingle',
+        args: [{
+          tokenIn: getAddress(token),
+          tokenOut: usdcToken,
+          amountIn: balance,
+          fee,
+          sqrtPriceLimitX96: 0n,
+        }],
+      });
+      const out = r[0];
+      if (out != null && (!freshBest || out > freshBest.amountOut)) {
+        freshBest = { fee, amountOut: out };
+      }
+    } catch { /* pool no existe en este tier */ }
+  }
+
+  let realValue = currentValue;
+  if (freshBest && freshBest.amountOut > 0n) {
+    realValue = freshBest.amountOut;
+  } else {
+    // Sin quote real disponible → el executor no podrá ejecutar tampoco:
+    // registrar y NO encolar (evita trigger->FAILED garantizado).
+    await updateAssetStatus({
+      walletId: wallet.id,
+      asset: token,
+      symbol,
+      balance: formatUnits(balance, decimals),
+      estimatedValue: formatUnits(currentValue, 18),
+      invested: formatUnits(invested, 18),
+      poolFee: priceSnapshot.fee,
+      action: 'HOLD',
+      reason: 'Trigger por snapshot pero sin quote real (pool sin liquidez) — no se encola',
+    });
+    return { action: 'SKIP', reason: 'no_real_quote' };
+  }
+
+  const realBelowStop = stopLossBps > 0n && realValue * BPS <= invested * stopLossBps;
+  const realAboveTake = takeProfitBps > 0n && realValue * BPS >= invested * takeProfitBps;
+
+  if (triggerType === 'stop_loss' && !realBelowStop) {
+    await updateAssetStatus({
+      walletId: wallet.id,
+      asset: token,
+      symbol,
+      balance: formatUnits(balance, decimals),
+      estimatedValue: formatUnits(realValue, 18),
+      invested: formatUnits(invested, 18),
+      poolFee: freshBest.fee,
+      action: 'HOLD',
+      reason: `Snapshot disparó SL pero valor real (${formatUnits(realValue, 18)}) esta sobre umbral — no se encola`,
+    });
+    return { action: 'HOLD', reason: 'real_quote_above_stop' };
+  }
+  if (triggerType === 'take_profit' && !realAboveTake) {
+    await updateAssetStatus({
+      walletId: wallet.id,
+      asset: token,
+      symbol,
+      balance: formatUnits(balance, decimals),
+      estimatedValue: formatUnits(realValue, 18),
+      invested: formatUnits(invested, 18),
+      poolFee: freshBest.fee,
+      action: 'HOLD',
+      reason: `Snapshot disparó TP pero valor real (${formatUnits(realValue, 18)}) esta bajo umbral — no se encola`,
+    });
+    return { action: 'HOLD', reason: 'real_quote_below_take' };
+  }
+
+  if (action === 'HOLD') {
+    return { action: 'HOLD', reason };
+  }
 
   const dedupKey = `sell:${CHAIN_ID}:${contractAddress.toLowerCase()}:${token.toLowerCase()}`;
   const isUnique = await setDedup(dedupKey, DEDUP_TTL_SECONDS);
