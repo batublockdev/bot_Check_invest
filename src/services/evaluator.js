@@ -189,14 +189,9 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
     return { action: 'HOLD', reason };
   }
 
-  // Trigger detected — enqueue with dedup
-  // Trigger detected — check cooldown (set by executor after trigger_expired,
-  // prevents SELL_ALL -> CANCELLED oscillation loops at threshold boundary)
-  const cooldownKey = `triggercooldown:${CHAIN_ID}:${contractAddress.toLowerCase()}:${token.toLowerCase()}`;
-  if (await getCooldown(cooldownKey)) {
-    console.log(`[evaluator] Cooldown active — skipping trigger for ${token.slice(0, 8)}... on ${contractAddress.slice(0, 8)}...`);
-    return { action: 'COOLDOWN', reason: 'Trigger cooldown active' };
-  }
+  // Trigger detected — enqueue with dedup (NO cooldown: un SL real violado
+  // no debe esperar; si revalida y cancela, el próximo ciclo re-dispara
+  // con el dedup de 5 min como único freno).
 
   const dedupKey = `sell:${CHAIN_ID}:${contractAddress.toLowerCase()}:${token.toLowerCase()}`;
   const isUnique = await setDedup(dedupKey, DEDUP_TTL_SECONDS);

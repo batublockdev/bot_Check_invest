@@ -569,9 +569,7 @@ async function processSellJob(job) {
     if (triggerType === 'stop_loss' && !belowStop) {
       console.log(`[executor] Stop loss no longer valid — price recovered`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
-      // Cooldown so the evaluator stops re-triggering every cycle while the
-      // price oscillates around the SL threshold.
-      await setCooldown(`triggercooldown:${chainId}:${contract.toLowerCase()}:${token.toLowerCase()}`, TRIGGER_COOLDOWN_SECONDS);
+      // Sin cooldown: el dedup de 5 min del evaluator es el único freno.
       await logActivity({
         walletId, type: 'sale', asset: token, assetSymbol: symbol,
         action: 'CANCELLED', reason: `SL revalidation failed — price recovered`,
@@ -582,9 +580,7 @@ async function processSellJob(job) {
     if (triggerType === 'take_profit' && !aboveTake) {
       console.log(`[executor] Take profit no longer valid — price dropped`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
-      // Cooldown so the evaluator stops re-triggering every cycle while the
-      // price oscillates around the TP threshold.
-      await setCooldown(`triggercooldown:${chainId}:${contract.toLowerCase()}:${token.toLowerCase()}`, TRIGGER_COOLDOWN_SECONDS);
+      // Sin cooldown: el dedup de 5 min del evaluator es el único freno.
       await logActivity({
         walletId, type: 'sale', asset: token, assetSymbol: symbol,
         action: 'CANCELLED', reason: `TP revalidation failed — price dropped`,
