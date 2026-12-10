@@ -39,40 +39,33 @@ function nonceKey(chainId, signerAddress) {
 export async function getNextNonce(publicClient, chainId, signerAddress) {
   const key = nonceKey(chainId, signerAddress);
 
-  // Check if we need to resync from chain
-  const lastResync = resyncTimestamps.get(key) || 0;
-  const needsResync = Date.now() - lastResync > RESYNC_INTERVAL_MS;
+  // FIX 2026-12-10: resync SIEMPRE contra el nonce PENDING (incluye TXs en
+  // mempool). Con tag 'latest' + throttle de 60s, tras TXs stuck/descartadas
+  // el manager devolvía nonces ya gastados → "nonce too low" en cadena.
+  // Una lectura extra por TX es barata vs el costo de nonces inválidos.
+  const onChainNonce = await publicClient.getTransactionCount({
+    address: signerAddress,
+    blockTag: 'pending',
+  }).catch(() => publicClient.getTransactionCount({ address: signerAddress }));
 
   const exists = await redis.exists(key);
+  const currentRedis = exists ? parseInt(await redis.get(key), 10) : onChainNonce;
 
-  if (!exists || needsResync) {
-    // Sync from on-chain
-    const onChainNonce = await publicClient.getTransactionCount({
-      address: signerAddress,
-    });
-
-    // Set to on-chain value (only if our tracking is behind)
-    const currentRedis = exists ? parseInt(await redis.get(key), 10) : 0;
-
-    if (onChainNonce > currentRedis) {
-      // On-chain is ahead (e.g. txs sent elsewhere) — resync
-      await redis.set(key, onChainNonce);
-      console.log(`[nonce] Resynced ${key} to on-chain value: ${onChainNonce}`);
-    } else if (!exists) {
-      await redis.set(key, onChainNonce);
-      console.log(`[nonce] Initialized ${key} from on-chain: ${onChainNonce}`);
-    } else if (currentRedis > onChainNonce + DRIFT_TOLERANCE) {
-      // Redis drifted ahead of the chain (e.g. accumulated rollbacks during
-      // failed sends). Every tx will be stuck with a future nonce and never
-      // mine — force the counter back to the on-chain truth.
-      await redis.set(key, onChainNonce);
+  if (onChainNonce !== currentRedis) {
+    // pending es la verdad: cubre TXs minadas Y TXs en mempool.
+    if (currentRedis < onChainNonce) {
+      console.log(`[nonce] Resynced ${key} ${currentRedis} -> pending on-chain: ${onChainNonce}`);
+    } else {
       console.error(
-        `[nonce] DRIFT DETECTED ${key}: redis=${currentRedis} >> onChain=${onChainNonce}. ` +
-        `Counter reset to on-chain value. Past txs were sent with invalid nonces.`
+        `[nonce] DRIFT DETECTED ${key}: redis=${currentRedis} >> pending=${onChainNonce}. ` +
+        `Counter reset to pending value. TXs con nonces >= ${onChainNonce} enviadas por este bot nunca minarán.`
       );
     }
-
+    await redis.set(key, onChainNonce);
     resyncTimestamps.set(key, Date.now());
+  } else {
+    resyncTimestamps.set(key, resyncTimestamps.get(key) && Date.now() - (resyncTimestamps.get(key) || 0) < RESYNC_INTERVAL_MS
+      ? resyncTimestamps.get(key) : Date.now());
   }
 
   // Atomic increment
