@@ -15,6 +15,7 @@ import {
   EVALUATOR_CONCURRENCY,
   MAX_ASSETS_PER_WALLET,
   BPS,
+  FEE_TIERS_V3,
   QUEUE_NAMES,
   CHAIN_ID,
   DEDUP_TTL_SECONDS,
@@ -145,10 +146,15 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
     return { action: 'SKIP', reason: 'No balance or no investment' };
   }
 
-  // Calculate current value from snapshot
-  const refAmount = 10n ** 18n;
+  // Calculate current value from snapshot.
+  // pricePerUnit is USDT per 1 real token (normalized by token decimals).
+  const tokenDecimals = await publicClient.readContract({
+    address: token,
+    abi: erc20Abi,
+    functionName: 'decimals',
+  });
   const pricePerUnit = BigInt(priceSnapshot.pricePerUnit);
-  const currentValue = (balance * pricePerUnit) / refAmount;
+  const currentValue = (balance * pricePerUnit) / (10n ** BigInt(tokenDecimals));
 
   // Check triggers
   const belowStop =
@@ -196,6 +202,7 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
   // confirma el trigger. Termina el loop trigger->cancel->retrigger.
   const usdcToken = getAddress(await readContract(contractAddress, 'usdc'));
   let freshBest = null;
+  let quoteErrors = [];
   for (const fee of FEE_TIERS_V3) {
     try {
       const r = await publicClient.readContract({
@@ -214,7 +221,10 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
       if (out != null && (!freshBest || out > freshBest.amountOut)) {
         freshBest = { fee, amountOut: out };
       }
-    } catch { /* pool no existe en este tier */ }
+    } catch (err) {
+      const msg = String(err?.shortMessage ?? err?.message ?? '');
+      if (msg) quoteErrors.push(`${fee}: ${msg.slice(0, 60)}`);
+    }
   }
 
   let realValue = currentValue;

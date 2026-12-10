@@ -25,7 +25,7 @@ import {
   CHAIN_ID,
 } from '../config.js';
 
-import { quoterV2Abi } from '../lib/abi.js';
+import { quoterV2Abi, erc20Abi } from '../lib/abi.js';
 import { initDB, getActiveMarkets, savePriceSnapshot } from '../lib/db.js';
 import { redis, cacheSnapshot } from '../lib/redis.js';
 
@@ -100,8 +100,16 @@ async function quoteMarket(market) {
   const tokenIn = getAddress(market.token_in);
   const tokenOut = getAddress(market.token_out);
 
-  // Reference amount: 1 unit with 18 decimals
-  const refAmount = 10n ** 18n;
+  // Reference amount: 1 real unit of tokenIn, scaled by its decimals.
+  // Example: BTCB has 8 decimals -> refAmount = 1e8 so the returned price is
+  // "USDT per 1 BTCB". Using 1e18 for an 8-decimal token would quote 1e10 BTCB
+  // and distort every downstream calculation.
+  const decimals = await publicClient.readContract({
+    address: tokenIn,
+    abi: erc20Abi,
+    functionName: 'decimals',
+  }).catch(() => 18);
+  const refAmount = 10n ** BigInt(decimals);
 
   // V3 quote
   const v3Result = await quoteBestV3(tokenIn, tokenOut, refAmount);

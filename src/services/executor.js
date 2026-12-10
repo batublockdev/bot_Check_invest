@@ -558,17 +558,24 @@ async function processSellJob(job) {
     // evaluator's price-engine quote by slippage/block timing).
     // REVAL_TOLERANCE_BPS: if the trigger fired but a fresh quote is within
     // this margin of the threshold, still execute (don't cancel).
+    // NOTA: la semántica del contrato es:
+    //   minimumToLose = invested * stopLossBps / 10000
+    //   minimumToWin    = invested * takeProfitBps / 10000
+    // es decir, stopLossBps es un PORCENTAJE DEL INVERTIDO (9500 = 95%, -5% loss).
+    // Por eso multiplicamos currentValue * 10000 <= invested * stopLossBps.
+    // Añadimos la tolerancia al umbral del contrato, no al producto cruzado.
     const REVAL_TOLERANCE_BPS = 50n; // 0.5%
     const belowStop =
       stopLossBps > 0n &&
-      currentValue * BPS <= invested * stopLossBps + (invested * REVAL_TOLERANCE_BPS) / BPS;
+      currentValue * BPS <= invested * (stopLossBps + REVAL_TOLERANCE_BPS);
     const aboveTake =
       takeProfitBps > 0n &&
-      currentValue * BPS >= invested * takeProfitBps - (invested * REVAL_TOLERANCE_BPS) / BPS;
+      currentValue * BPS >= invested * (takeProfitBps - REVAL_TOLERANCE_BPS);
 
     if (triggerType === 'stop_loss' && !belowStop) {
       const thresholdRaw = (invested * stopLossBps) / BPS;
-      console.log(`[executor] Stop loss no longer valid — price recovered | currentValue: ${formatUnits(currentValue, 18)} | umbral SL+tol: ${formatUnits(thresholdRaw + (invested * REVAL_TOLERANCE_BPS) / BPS, 18)} | invested: ${formatUnits(invested, 18)} | fee: ${freshQuote.fee}`);
+      const thresholdWithTol = (invested * (stopLossBps + REVAL_TOLERANCE_BPS)) / BPS;
+      console.log(`[executor] Stop loss no longer valid — price recovered | currentValue: ${formatUnits(currentValue, 18)} | umbral SL: ${formatUnits(thresholdRaw, 18)} | umbral SL+tol: ${formatUnits(thresholdWithTol, 18)} | invested: ${formatUnits(invested, 18)} | fee: ${freshQuote.fee}`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
       // Sin cooldown: el dedup de 5 min del evaluator es el único freno.
       await logActivity({
@@ -579,7 +586,9 @@ async function processSellJob(job) {
     }
 
     if (triggerType === 'take_profit' && !aboveTake) {
-      console.log(`[executor] Take profit no longer valid — price dropped`);
+      const thresholdRaw = (invested * takeProfitBps) / BPS;
+      const thresholdWithTol = (invested * (takeProfitBps - REVAL_TOLERANCE_BPS)) / BPS;
+      console.log(`[executor] Take profit no longer valid — price dropped | currentValue: ${formatUnits(currentValue, 18)} | umbral TP: ${formatUnits(thresholdRaw, 18)} | umbral TP-tol: ${formatUnits(thresholdWithTol, 18)} | invested: ${formatUnits(invested, 18)} | fee: ${freshQuote.fee}`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
       // Sin cooldown: el dedup de 5 min del evaluator es el único freno.
       await logActivity({
