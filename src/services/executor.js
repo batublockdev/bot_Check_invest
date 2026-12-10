@@ -951,10 +951,10 @@ async function processInvestJob(job) {
 
       // Monto estimado para este asset: allocation % del balance base
       // (solo se usa para el quote de elección de ruta, el contrato reparte el real)
-      let amountEst = baseBal / BigInt(assets.length || 1);
+      let amountEst = usdcBalance / BigInt(assets.length || 1);
       try {
         const cfg = await readContract(contract, 'assetConfig', [token]);
-        amountEst = (baseBal * BigInt(cfg[0])) / 10000n;
+          amountEst = (usdcBalance * BigInt(cfg[0])) / 10000n;
       } catch { /* fallback a quinta parte */ }
       if (amountEst === 0n) amountEst = 10n ** 17n; // 0.1 base mínimo para el quote
 
@@ -1157,10 +1157,10 @@ async function processInvestJob(job) {
           usingCustomPaths = true;
           const rebuilt = [];
           for (let i = 0; i < assets.length; i++) {
-            let amountEst = baseBal / BigInt(assets.length || 1);
+            let amountEst = usdcBalance / BigInt(assets.length || 1);
             try {
               const cfg = await readContract(contract, 'assetConfig', [assets[i]]);
-              amountEst = (baseBal * BigInt(cfg[0])) / 10000n;
+              amountEst = (usdcBalance * BigInt(cfg[0])) / 10000n;
             } catch { /* fallback */ }
             if (amountEst === 0n) amountEst = 10n ** 17n;
             const route = await buildBestRoutePath(base, assets[i], amountEst);

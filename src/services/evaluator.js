@@ -210,8 +210,27 @@ async function evaluateTokenPosition(wallet, token, priceSnapshot) {
   // NOTE: serialize BigInt to string — BullMQ job payloads must be JSON-safe.
   let v4SellPools = [];
   try {
-    const raw = await readContract(contractAddress, 'getV4SellPools', [token]);
-    v4SellPools = JSON.parse(JSON.stringify(raw ?? [], (_, v) =>
+    // v4SellPoolsByToken es un mapping(address => V4PoolData[]) — se lee índice
+    // por índice hasta que revierte (no existe getter tipo array del mapping).
+    let idx = 0;
+    for (;;) {
+      try {
+        const p = await readContract(contractAddress, 'v4SellPoolsByToken', [token, BigInt(idx)]);
+        v4SellPools.push({
+          tokenIn: p[0],
+          tokenOut: p[1],
+          fee: p[2].toString(),
+          tickSpacing: p[3].toString(),
+          hooks: p[4],
+        });
+        idx++;
+      } catch (readErr) {
+        const msg = String(readErr?.shortMessage ?? readErr?.message ?? '');
+        if (/network|timeout|rate|429|server error/i.test(msg)) throw readErr;
+        break; // índice fuera de rango — fin del array
+      }
+    }
+    v4SellPools = JSON.parse(JSON.stringify(v4SellPools, (_, v) =>
       typeof v === 'bigint' ? v.toString() : v
     ));
   } catch {
