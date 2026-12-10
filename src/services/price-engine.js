@@ -136,11 +136,16 @@ async function quoteMarket(market) {
 
   const blockNumber = await publicClient.getBlockNumber();
 
+  // FIX 2026-12-10: pricePerUnit SIEMPRE es por 1 unidad entera del token.
+  // Cotizamos refAmount pequeño (sin price impact) y normalizamos a 1 unidad:
+  //   pricePerUnit = amountOut * (10^decimals) / refAmount
+  // (con refAmount = 10^(dec-2) es equivalente a amountOut * 100)
+  const pricePerUnit = (best.amountOut * 10n ** BigInt(decimals)) / refAmount;
   const snapshot = {
     marketId: market.id,
     tokenIn,
     tokenOut,
-    pricePerUnit: best.amountOut.toString(),
+    pricePerUnit: pricePerUnit.toString(),
     fee: best.fee || null,
     source: best.source,
     blockNumber: blockNumber.toString(),
