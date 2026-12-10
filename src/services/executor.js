@@ -39,6 +39,8 @@ import {
   DRY_RUN,
   MIN_INVEST_AMOUNT,
   INV_TX_GAS,
+  MEASURED_GAS_MARGIN_NUM,
+  MEASURED_GAS_MARGIN_DEN,
 } from '../config.js';
 
 import {
@@ -1041,16 +1043,15 @@ async function processInvestJob(job) {
     for (let attempt = 1; attempt <= INVEST_ATTEMPTS; attempt++) {
       try {
         const gasPriceWei = await getMinGasPrice();
-        // Firmar + fan-out a todos los RPCs + verificar propagación.
-        // Un solo nodo puede aceptar la TX y descartarla silenciosamente.
-        txHash = await broadcastTxWithFanout({
-          to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: gasPriceWei,
-        });
-        let propagated = await verifyPropagation(txHash);
+        // FIX stuck mempool: firmar con gas dinámico (medido*1.3), no el fixed
+        // INV_TX_GAS (40M) — nodos BSC descartan gas limits irrealmente altos.
+        const txGas = measuredGas
+          ? (measuredGas * MEASURED_GAS_MARGIN_NUM) / MEASURED_GAS_MARGIN_DEN
+          : INV_TX_GAS;
         // Cap de gasPrice por balance: nunca firmar una replacement que
         // el bot no pueda pagar (costo = gas × gasPrice ≤ 50% del balance).
         const balanceWei = await publicClient.getBalance({ address: account.address });
-        const maxPayable = balanceWei / 2n / INV_TX_GAS;
+        const maxPayable = balanceWei / 2n / txGas;
         const clampGwei = (gweiWei) => (gweiWei > maxPayable ? maxPayable : gweiWei);
         let bump = 1n;
         for (let i = 0; i < 3 && !propagated; i++) {
@@ -1058,7 +1059,7 @@ async function processInvestJob(job) {
           const bumpedWei = clampGwei((gasPriceWei * bump));
           console.warn(`[executor] TX no propagada — rebroadcast con gas x${bump} (gasPrice ${(Number(bumpedWei) / 1e9).toFixed(2)} gwei)`);
           txHash = await broadcastTxWithFanout({
-            to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: bumpedWei,
+            to: contract, data: investData, nonce, gas: txGas, gasPrice: bumpedWei,
           });
           propagated = await verifyPropagation(txHash);
         }

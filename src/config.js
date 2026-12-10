@@ -70,7 +70,14 @@ export const GAS_BUMP_FACTOR = Number(optional('GAS_BUMP_FACTOR', '2'));
 // (5 assets, paths vacíos): eth_estimateGas = 3,316,088. TX vieja exitosa
 // gastó 3.78M con 6 assets → 4M con margen. Cabe en cualquier RPC público
 // (< cap 16.77M), no requiere RPC sin cap.
-export const INV_TX_GAS = BigInt(optional('INV_TX_GAS', '40000000'));
+// FIX 2026-12-10: el default anterior era 40_000_000 — las TXs quedaban stuck
+// en mempool (nodos BSC descartan gas limits irrealmente altos a gasPrice de
+// piso y nunca minan). El executor ahora firma con gas dinámico
+// (measuredGas * 1.3); este valor queda solo como fallback/techo del gas límite.
+export const INV_TX_GAS = BigInt(optional("INV_TX_GAS", "6000000"));
+// Margen sobre gas medido para el gas limit firmado (x1.3).
+export const MEASURED_GAS_MARGIN_NUM = 13n;
+export const MEASURED_GAS_MARGIN_DEN = 10n;
 export const PAUSE_SECONDS = 24 * 60 * 60; // 24h pause after sale
 
 // --------------------------------------------------
