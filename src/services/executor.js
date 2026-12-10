@@ -958,7 +958,7 @@ async function processInvestJob(job) {
       } catch { /* fallback a quinta parte */ }
       if (amountEst === 0n) amountEst = 10n ** 17n; // 0.1 base mínimo para el quote
 
-      const route = await buildBestRoutePath(base, token, amountEst);
+      const route = await buildBestRoutePath(usdcAddress, token, amountEst);
       if (route) {
         builtPaths.push(route.hops > 1 ? route.path : '0x'); // pool directo → auto-detect (más barato)
         console.log(`[executor] Ruta ${route.hops === 1 ? 'directo' : 'via WBNB ' + route.fees.join('/')} para ${token.slice(0, 8)}... out=${formatUnits(route.amountOut, 18)}`);
@@ -1163,7 +1163,7 @@ async function processInvestJob(job) {
               amountEst = (usdcBalance * BigInt(cfg[0])) / 10000n;
             } catch { /* fallback */ }
             if (amountEst === 0n) amountEst = 10n ** 17n;
-            const route = await buildBestRoutePath(base, assets[i], amountEst);
+            const route = await buildBestRoutePath(usdcAddress, assets[i], amountEst);
             rebuilt.push(route && route.hops > 1 ? route.path : '0x');
           }
           if (rebuilt.some((p) => p.length > 2)) {
