@@ -1053,6 +1053,12 @@ async function processInvestJob(job) {
         const balanceWei = await publicClient.getBalance({ address: account.address });
         const maxPayable = balanceWei / 2n / txGas;
         const clampGwei = (gweiWei) => (gweiWei > maxPayable ? maxPayable : gweiWei);
+        // Firmar + fan-out a todos los RPCs + verificar propagación.
+        // Un solo nodo puede aceptar la TX y descartarla silenciosamente.
+        txHash = await broadcastTxWithFanout({
+          to: contract, data: investData, nonce, gas: txGas, gasPrice: gasPriceWei,
+        });
+        let propagated = await verifyPropagation(txHash);
         let bump = 1n;
         for (let i = 0; i < 3 && !propagated; i++) {
           bump *= BigInt(Math.round(GAS_BUMP_FACTOR));
