@@ -481,7 +481,10 @@ async function processSellJob(job) {
 
   const contract = getAddress(contractAddress);
   const token = getAddress(tokenAddress);
-  const lockKey = `lock:${chainId}:${contract.toLowerCase()}:${token.toLowerCase()}`;
+  // Lock a NIVEL DE WALLET (no por token): serializa todas las ventas del
+  // mismo contrato — evita que jobs concurrentes se disputen el nonce dentro
+  // de la ventana de 2 bloques del anti-sandwich.
+  const lockKey = `lock:${chainId}:${contract.toLowerCase()}:sellwallet`;
 
   console.log(`[executor] Sell: ${triggerType} for ${token.slice(0, 8)}... on ${contract.slice(0, 8)}...`);
 
@@ -640,15 +643,11 @@ async function processSellJob(job) {
     });
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    const waitNextBlock = async (afterBlock, timeoutMs = 20_000) => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        const b = await publicClient.getBlockNumber();
-        if (b > afterBlock) return b;
-        await sleep(500);
-      }
-      return null;
-    };
+    // Presupuesto de gas por job de venta: abortar limpio si se agota (los
+    // retries de TX1/TX2 queman BNB; el SL re-triggerea en el próximo ciclo).
+    const SELL_GAS_BUDGET_WEI = 500000n * 10n ** 9n; // 0.0005 BNB
+    let gasSpent = 0n;
+    const budgetLeft = () => gasSpent < SELL_GAS_BUDGET_WEI;
 
     const MAX_SELL_PAIR_ATTEMPTS = 3;
     let sold = false;
@@ -656,6 +655,10 @@ async function processSellJob(job) {
     let finalReceipt = null;
 
     for (let pair = 1; pair <= MAX_SELL_PAIR_ATTEMPTS && !sold; pair++) {
+      if (!budgetLeft()) {
+        console.warn(`[executor] Presupuesto de gas agotado (${Number(gasSpent)/1e9}/500 gwei-wei BNB) — abortando job de venta`);
+        break;
+      }
       // ---------- FASE 1: TX de señal (o reutilizar señal existente) ----------
       let signalBlock = null;
       const ts = await readContract(contract, 'triggerState', [token]);
@@ -699,15 +702,13 @@ async function processSellJob(job) {
         }
       }
 
-      // ---------- FASE 2: TX de ejecución en bloque signalBlock + 1 ----------
-      // Esperar al bloque siguiente y disparar TX2 con gas bumped para ganar
-      // la ventana de 1 bloque (~3s en BSC).
-      const nextBlk = await waitNextBlock(signalBlock, 15_000);
-      if (nextBlk === null || nextBlk > signalBlock + 1n) {
-        // Nos pasamos de ventana — la señal caduca. Repetir el par.
-        console.warn(`[executor] Ventana perdida (next=${nextBlk}, señal=${signalBlock}) — re-armando`);
-        continue;
-      }
+      // ---------- FASE 2: TX de ejecución INMEDIATA ----------
+      // TX1 acaba de minar en signalBlock. Disparamos TX2 YA (sin esperar a
+      // "ver" el bloque siguiente: el observe del RPC llega tarde y la ventana
+      // se pierde). Si TX2 mina en signalBlock+1 → vende. Si cae en N+2,
+      // revierte con NotReadyToSell (barato) y re-armamos el par.
+      // Gas bumped x2 para prioridad de inclusión en el bloque siguiente.
+      if (!budgetLeft()) break;
 
       // TX2 con gasPrice bumped (+50%) para prioridad en el bloque
       const tx2Nonce = await getNextNonce(publicClient, chainId, account.address);
@@ -723,6 +724,7 @@ async function processSellJob(job) {
           hash: tx2Hash, timeout: TX_TIMEOUT_MS,
         });
         forceResync(chainId, account.address);
+        gasSpent += (r2.gasUsed ?? 0n) * (r2.effectiveGasPrice ?? 0n);
         if (r2.status === 'success') {
           // Confirmar que de verdad vendió: evento de venta en el receipt.
           const hasSellEvent = (r2.logs ?? []).some((l) =>
@@ -733,30 +735,10 @@ async function processSellJob(job) {
             finalReceipt = r2;
             console.log(`[executor] ✓ VENTA confirmada en bloque ${r2.blockNumber}: ${tx2Hash}`);
           } else {
-            // Éxito sin evento = otra señal guardada (precio seguía en zona);
-            // tratar este bloque como nueva señal y disparar de nuevo YA.
-            console.warn(`[executor] TX2 éxito sin evento de venta — re-armando desde bloque ${r2.blockNumber}`);
-            signalBlock = r2.blockNumber;
-            // segundo disparo inmediato (bloque + 1)
-            const tx3Nonce = await getNextNonce(publicClient, chainId, account.address);
-            const nextBlk2 = await waitNextBlock(signalBlock, 15_000);
-            if (nextBlk2 !== null && nextBlk2 <= signalBlock + 1n) {
-              const tx3Hash = await broadcastTxWithFanout({
-                to: contract, data: sellData, nonce: tx3Nonce,
-                gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
-                gasPrice: (await getMinGasPrice()) * 3n / 2n,
-              });
-              const r3 = await publicClient.waitForTransactionReceipt({
-                hash: tx3Hash, timeout: TX_TIMEOUT_MS,
-              });
-              if (r3.status === 'success' &&
-                  (r3.logs ?? []).some((l) => SELL_EVENT_TOPICS.includes((l.topics ?? [])[0]))) {
-                sold = true;
-                finalTxHash = tx3Hash;
-                finalReceipt = r3;
-                console.log(`[executor] ✓ VENTA confirmada en bloque ${r3.blockNumber}: ${tx3Hash}`);
-              }
-            }
+            // Éxito sin evento = otra señal guardada (precio seguía en zona):
+            // el loop del par TX1/TX2 re-armanda sola en la próxima iteración
+            // (triggerState reutilizable si sigue fresca).
+            console.warn(`[executor] TX2 éxito sin evento de venta — re-armando el par`);
           }
         } else {
           console.error(`[executor] TX2 revertida: ${tx2Hash}`);
