@@ -567,7 +567,8 @@ async function processSellJob(job) {
       currentValue * BPS >= invested * takeProfitBps - (invested * REVAL_TOLERANCE_BPS) / BPS;
 
     if (triggerType === 'stop_loss' && !belowStop) {
-      console.log(`[executor] Stop loss no longer valid — price recovered`);
+      const thresholdRaw = (invested * stopLossBps) / BPS;
+      console.log(`[executor] Stop loss no longer valid — price recovered | currentValue: ${formatUnits(currentValue, 18)} | umbral SL+tol: ${formatUnits(thresholdRaw + (invested * REVAL_TOLERANCE_BPS) / BPS, 18)} | invested: ${formatUnits(invested, 18)} | fee: ${freshQuote.fee}`);
       await updateExecutionRecord(execRecordId, { status: 'failed', error: 'Trigger expired' });
       // Sin cooldown: el dedup de 5 min del evaluator es el único freno.
       await logActivity({
