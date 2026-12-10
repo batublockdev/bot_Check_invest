@@ -1094,12 +1094,18 @@ async function processInvestJob(job) {
           to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: gasPriceWei,
         });
         let propagated = await verifyPropagation(txHash);
+        // Cap de gasPrice por balance: nunca firmar una replacement que
+        // el bot no pueda pagar (costo = gas × gasPrice ≤ 50% del balance).
+        const balanceWei = await publicClient.getBalance({ address: account.address });
+        const maxPayable = balanceWei / 2n / INV_TX_GAS;
+        const clampGwei = (gweiWei) => (gweiWei > maxPayable ? maxPayable : gweiWei);
         let bump = 1n;
         for (let i = 0; i < 3 && !propagated; i++) {
-          bump *= BigInt(Math.round(GAS_BUMP_FACTOR * 100));
-          console.warn(`[executor] TX no propagada — rebroadcast con gas x${bump / 100n}`);
+          bump *= BigInt(Math.round(GAS_BUMP_FACTOR));
+          const bumpedWei = clampGwei((gasPriceWei * bump));
+          console.warn(`[executor] TX no propagada — rebroadcast con gas x${bump} (gasPrice ${(Number(bumpedWei) / 1e9).toFixed(2)} gwei)`);
           txHash = await broadcastTxWithFanout({
-            to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: (gasPriceWei * bump) / 100n,
+            to: contract, data: investData, nonce, gas: INV_TX_GAS, gasPrice: bumpedWei,
           });
           propagated = await verifyPropagation(txHash);
         }
