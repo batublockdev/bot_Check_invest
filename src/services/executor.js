@@ -647,6 +647,39 @@ async function processSellJob(job) {
       }
     }
 
+    // ============ SIMULACIÓN PREVIA (FIX 2026-12-14) ============
+    // Antes de quemar gas: simular selltoken contra el estado actual.
+    // Si revierte (ruta vacía, piso TWAP, rol, etc.), NO broadcastear.
+    // Evita el loop de TXs fallidas cada ~1.5s visto el 2026-12-14 (BTCB SL).
+    try {
+      await publicClient.simulateContract({
+        address: contract,
+        abi: stockWalletAbi,
+        functionName: 'selltoken',
+        args: [token, sellPath, v4SellPools || []],
+        account,
+      });
+      console.log(`[executor] Simulación selltoken OK — procediendo a broadcast`);
+    } catch (simErr) {
+      const w = simErr.walk ? simErr.walk() : simErr;
+      const simReason = String(w.shortMessage ?? w.message ?? 'unknown').slice(0, 300);
+      console.error(`[executor] ✗ Simulación selltoken revertida — NO broadcast: ${simReason}`);
+      await updateExecutionRecord(execRecordId, {
+        status: 'failed',
+        error: `Pre-send simulation reverted: ${simReason}`,
+      });
+      await logActivity({
+        walletId, type: 'sale', asset: token, assetSymbol: symbol,
+        action: 'FAILED', reason: `Simulation reverted before send: ${simReason}`,
+      });
+      // Cooldown de fallo: 30 min sin re-enqueue del mismo token.
+      // El evaluator usa setDedup(NX) sobre esta clave — mientras exista, no re-dispara.
+      const failDedupKey = `sell:${chainId}:${contract.toLowerCase()}:${token.toLowerCase()}`;
+      await redis.set(failDedupKey, '1', 'EX', 1800);
+      console.log(`[executor] Cooldown de fallo activado 30 min para ${symbol} (key ${failDedupKey.slice(0, 40)}...)`);
+      return { status: 'failed', reason: 'simulation_failed' };
+    }
+
     // ============ FLUJO 1 TX (contrato TWAP v2) ============
     // El contrato v2 elimino la confirmacion de 2 bloques (triggerState ya no existe).
     // selltoken ahora ejecuta la venta EN LA MISMA TX con un piso TWAP adaptativo:
