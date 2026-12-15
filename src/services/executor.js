@@ -631,7 +631,13 @@ async function processSellJob(job) {
     // Mismo remedio que invest: construir path V3 multi-hop con quote fresco
     // (token → WBNB → base) y pasarlo en el calldata de selltoken.
     let sellPath = assetPath && assetPath !== '0x' ? assetPath : '0x';
-    if (sellPath === '0x' && (!v4SellPools || v4SellPools.length === 0)) {
+    // FIX 2026-12-14 (V3TooLittleReceived): construir SIEMPRE el path V3 explícito
+    // cuando assetPath está vacío — aunque existan v4SellPools. El pool directo
+    // (ej. BTCB->USDT fee 500) es más barato y el auto-detect del contrato puede
+    // elegir con el mismo quote. buildBestRoutePath ya prueba directo primero
+    // (todos los fee tiers) y cae a vía WBNB. Con path explícito en calldata no
+    // dependemos del auto-detect on-chain.
+    if (sellPath === '0x') {
       const route = await buildBestRoutePath(token, baseToken, balance);
       if (route) {
         sellPath = route.path;
