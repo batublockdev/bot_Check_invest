@@ -153,6 +153,41 @@ async function getMinGasPrice() {
   return BigInt(Math.round(gwei * 1e9 * _gasBumpMultiplier));
 }
 
+/**
+ * FIX 2026-12-15: gasPrice de venta SIN floor inflado ni bump acumulado.
+ * 1) BaseFee de red + margen 20%, SIN floor MIN_GAS_PRICE_GWEI cuando la red
+ *    está barata (BSC ~0.05 gwei; el floor de 0.1 pagaba 2x sin motivo).
+ * 2) El bump solo aplica al MISMO nonce dentro de un intento de replacement;
+ *    nunca persiste entre ventas (lección: la sesión de spam dejo el
+ *    multiplicador en x13 y las TXs salian con costo 0.0004 BNB).
+ * 3) Cap duro por balance: costo estimado (gasLimit x gasPrice) nunca > 40%
+ *    del balance — con balance justo, baja el gasPrice en vez de revertir.
+ */
+async function getSellGasPrice(gasLimit) {
+  let gwei = 0;
+  try {
+    const block = await publicClient.getBlock({ blockTag: 'latest' });
+    if (block.baseFeePerGas) gwei = (Number(block.baseFeePerGas) / 1e9) * 1.2;
+  } catch { /* sin baseFee -> usar gasPrice de red */ }
+  if (!gwei) {
+    try {
+      const gp = await publicClient.getGasPrice();
+      gwei = Number(gp) / 1e9;
+    } catch { gwei = MIN_GAS_PRICE_GWEI; }
+  }
+  // Cap por balance: si el costo estimado excede 40% del balance, bajar gasPrice.
+  try {
+    const balanceWei = await publicClient.getBalance({ address: account.address });
+    const maxByBalance = Number(balanceWei * 40n / 100n) / Number(gasLimit || 600_000n);
+    const maxGwei = maxByBalance * 1e9;
+    if (gwei > maxGwei) {
+      console.warn(`[executor] gasPrice ${gwei.toFixed(3)} gwei > balance/40% gas (max ${maxGwei.toFixed(4)} gwei) — clamped`);
+      gwei = maxGwei;
+    }
+  } catch { /* si falla getBalance, enviar sin cap */ }
+  return BigInt(Math.max(1, Math.round(gwei * 1e9)));
+}
+
 // --------------------------------------------------
 // Gas management — WBNB unwrap inteligente
 // --------------------------------------------------
@@ -722,14 +757,26 @@ async function processSellJob(job) {
     let finalReceipt = null;
 
     try {
+      // FIX 2026-12-15: gas de TX medido (estimateGas) en vez del cap fijo de
+      // 600k+ — la venta directa sale con ~540k, pagando solo lo real.
+      let sellGas;
+      try {
+        sellGas = await publicClient.estimateGas({ account, to: contract, data: sellData });
+        sellGas = (sellGas * 130n) / 100n; // margen 30%
+      } catch {
+        sellGas = INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n;
+      }
+      if (sellGas < 600_000n) sellGas = 600_000n; // piso de seguridad por manipulación/TWAP
+      const sellGasPrice = await getSellGasPrice(sellGas);
+      resetGasBump(); // el bump de ventas previas NUNCA arrastra a la siguiente
       const sellHash = await broadcastTxWithFanout({
         to: contract,
         data: sellData,
         nonce: sellNonce,
-        gas: INV_TX_GAS > 600000n ? INV_TX_GAS : 600_000n,
-        gasPrice: await getMinGasPrice(),
+        gas: sellGas,
+        gasPrice: sellGasPrice,
       });
-      console.log(`[executor] selltoken v2 (1 TX) broadcast, nonce ${sellNonce}`);
+      console.log(`[executor] selltoken v2 (1 TX) broadcast, nonce ${sellNonce}, gas ${sellGas}, gasPrice ${(Number(sellGasPrice) / 1e9).toFixed(3)} gwei (costo ≈ ${Number(sellGas * sellGasPrice) / 1e18} BNB)`);
 
       const receipt = await publicClient.waitForTransactionReceipt({
         hash: sellHash, timeout: TX_TIMEOUT_MS,
