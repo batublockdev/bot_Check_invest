@@ -418,7 +418,11 @@ const encodeV3Path = (addrs, fees) => '0x' + addrs.map(_tkHex).reduce(
  * @returns {{ path: string, amountOut: bigint, hops: number, fees: number[] } | null}
  */
 async function buildBestRoutePath(baseToken, targetToken, amountIn) {
-  // 1) directo (4 fee tiers)
+  // FIX 2026-12-14: elegir el MEJOR quote entre todos los fee tiers, no el
+  // primero > 0. Los pools de polvo (ej. BTCB->USDT fee 100: 119,570 wei)
+  // hacen que el primer-positivo devuelva nada → V3TooLittleReceived en el
+  // contrato (minimumOut no se cumple con salida de polvo).
+  const quotes = [];
   for (const fee of FEE_TIERS_V3) {
     try {
       const r = await publicClient.readContract({
@@ -427,8 +431,12 @@ async function buildBestRoutePath(baseToken, targetToken, amountIn) {
         functionName: 'quoteExactInputSingle',
         args: [{ tokenIn: baseToken, tokenOut: targetToken, amountIn, fee, sqrtPriceLimitX96: 0n }],
       });
-      if (r[0] > 0n) return { path: encodeV3Path([baseToken, targetToken], [fee]), amountOut: r[0], hops: 1, fees: [fee] };
+      if (r[0] > 0n) quotes.push({ path: encodeV3Path([baseToken, targetToken], [fee]), amountOut: r[0], hops: 1, fees: [fee] });
     } catch { /* pool no existe */ }
+  }
+  if (quotes.length > 0) {
+    quotes.sort((a, b) => (a.amountOut > b.amountOut ? -1 : 1));
+    return quotes[0];
   }
   // 2) vía WBNB: base → WBNB → target
   for (const fee1 of FEE_TIERS_V3) {
